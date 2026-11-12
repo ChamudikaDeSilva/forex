@@ -4,7 +4,20 @@ from math import isfinite
 
 
 TIMEFRAMES = {"M1": 60, "M5": 300, "M15": 900, "H1": 3600, "H4": 14400, "D": 86400}
-PAIRS = ("EUR_USD", "GBP_USD", "XAU_USD")
+PAIRS = (
+    "EUR_USD",
+    "GBP_USD",
+    "USD_JPY",
+    "AUD_USD",
+    "USD_CAD",
+    "USD_CHF",
+    "NZD_USD",
+    "EUR_GBP",
+    "EUR_JPY",
+    "GBP_JPY",
+    "XAU_USD",
+    "XAG_USD",
+)
 TREND_TIMEFRAMES = ("H1", "H4", "D")
 
 
@@ -54,22 +67,40 @@ class Config:
 
 
 def config_for(pair: str, quality: str = "standard", **overrides: object) -> Config:
-    # Gold uses absolute dollar distances.
-    # When quality is high, enforce 3-bar swing window and healthy institutional displacement.
-    # When quality is standard, use classic parameters. Explicit overrides take precedence.
-    gold = pair == "XAU_USD"
+    is_gold = pair == "XAU_USD"
+    is_silver = pair == "XAG_USD"
+    is_jpy = "JPY" in pair
+
     if overrides.get("quality") == "high" or (quality == "high" and "quality" not in overrides):
+        if is_gold:
+            stop_buffer, min_gap = 0.15, 0.15
+        elif is_silver:
+            stop_buffer, min_gap = 0.05, 0.03
+        elif is_jpy:
+            stop_buffer, min_gap = 0.015, 0.008
+        else:
+            stop_buffer, min_gap = 0.00015, 0.00008
+
         values: dict[str, object] = {
             "swing_window": 3,
-            "stop_buffer": 0.15 if gold else 0.00015,
-            "min_gap": 0.15 if gold else 0.00008,
+            "stop_buffer": stop_buffer,
+            "min_gap": min_gap,
             "quality": "high",
         }
     else:
+        if is_gold:
+            stop_buffer, min_gap = 0.10, 0.05
+        elif is_silver:
+            stop_buffer, min_gap = 0.03, 0.02
+        elif is_jpy:
+            stop_buffer, min_gap = 0.010, 0.005
+        else:
+            stop_buffer, min_gap = 0.00010, 0.00005
+
         values = {
             "swing_window": 2,
-            "stop_buffer": 0.1 if gold else 0.0001,
-            "min_gap": 0.05 if gold else 0.00005,
+            "stop_buffer": stop_buffer,
+            "min_gap": min_gap,
             "quality": "standard",
         }
     values.update(overrides)

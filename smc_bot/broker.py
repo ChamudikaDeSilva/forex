@@ -25,8 +25,13 @@ class BrokerError(RuntimeError):
 
 
 def format_price(pair: str, price: float) -> str:
-    """Format price to instrument precision (2 decimals for Gold, 5 for FX)."""
-    digits = 2 if pair == "XAU_USD" else 5
+    """Format price to instrument precision (2 decimals for Gold, 3 for JPY/Silver, 5 for FX)."""
+    if pair == "XAU_USD":
+        digits = 2
+    elif "JPY" in pair or pair == "XAG_USD":
+        digits = 3
+    else:
+        digits = 5
     return f"{price:.{digits}f}"
 
 
@@ -144,7 +149,7 @@ class OandaBroker:
         if not math.isfinite(risk_pct) or risk_pct <= 0 or risk_pct > 20:
             raise ValueError("risk_pct must be positive and at most 20%")
 
-        precision = 2 if pair == "XAU_USD" else 5
+        precision = 2 if pair == "XAU_USD" else (3 if "JPY" in pair or pair == "XAG_USD" else 5)
         distance = round(abs(entry - stop), precision)
         if distance <= 0:
             raise ValueError("Stop loss distance must be positive")
@@ -155,9 +160,12 @@ class OandaBroker:
             raise BrokerError(f"Account NAV is insufficient ({nav})")
 
         risk_amount = nav * (risk_pct / 100.0)
-        # For EUR/USD, GBP/USD, and XAU/USD (quote currency is USD),
-        # 1 unit price change of 1.0 = $1.00 USD.
-        raw_units = int(round(risk_amount / distance))
+        if "JPY" in pair:
+            raw_units = int(round((risk_amount * entry) / distance))
+        elif pair == "XAG_USD":
+            raw_units = int(round(risk_amount / (50.0 * distance)))
+        else:
+            raw_units = int(round(risk_amount / distance))
         if raw_units < 1:
             raise BrokerError(
                 f"Calculated size {raw_units} is below minimum 1 unit (risk: ${risk_amount:.2f}, distance: {distance:.5f})"

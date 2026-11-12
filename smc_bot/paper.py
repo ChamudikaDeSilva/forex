@@ -120,12 +120,17 @@ class PaperTrader:
         stop: float,
         risk_pct: float = 1.0,
     ) -> float:
-        distance = round(abs(entry - stop), 2 if pair == "XAU_USD" else 5)
+        precision = 2 if pair == "XAU_USD" else (3 if "JPY" in pair or pair == "XAG_USD" else 5)
+        distance = round(abs(entry - stop), precision)
         if distance <= 0:
             raise ValueError("Stop loss distance must be positive")
         risk_usd = self.balance * (risk_pct / 100.0)
         if pair == "XAU_USD":
             lots = risk_usd / (100.0 * distance)
+        elif pair == "XAG_USD":
+            lots = risk_usd / (5000.0 * distance)
+        elif "JPY" in pair:
+            lots = (risk_usd * entry) / (100000.0 * distance)
         else:
             lots = risk_usd / (100000.0 * distance)
         return max(0.01, round(lots, 2))

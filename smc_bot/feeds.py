@@ -164,7 +164,16 @@ class YahooFeed:
     SYMBOL_MAP = {
         "EUR_USD": "EURUSD=X",
         "GBP_USD": "GBPUSD=X",
+        "USD_JPY": "JPY=X",
+        "AUD_USD": "AUDUSD=X",
+        "USD_CAD": "CAD=X",
+        "USD_CHF": "CHF=X",
+        "NZD_USD": "NZDUSD=X",
+        "EUR_GBP": "EURGBP=X",
+        "EUR_JPY": "EURJPY=X",
+        "GBP_JPY": "GBPJPY=X",
         "XAU_USD": "GC=F",
+        "XAG_USD": "SI=F",
     }
     TIMEFRAME_MAP = {
         "M1": ("1m", "5d"),

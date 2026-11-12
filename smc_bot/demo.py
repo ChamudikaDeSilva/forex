@@ -13,7 +13,14 @@ START = datetime(2026, 1, 12, 0, 0, tzinfo=timezone.utc)
 
 
 def synthetic_bundle(pair: str = "EUR_USD") -> dict[str, list[Candle]]:
-    base, scale = (2500.0, 1.0) if pair == "XAU_USD" else (1.1, 0.0001)
+    if pair == "XAU_USD":
+        base, scale = 2500.0, 1.0
+    elif pair == "XAG_USD":
+        base, scale = 30.0, 0.05
+    elif "JPY" in pair:
+        base, scale = 150.0, 0.01
+    else:
+        base, scale = 1.1, 0.0001
 
     def price(value: float) -> float:
         return base + (value - 100) * scale
