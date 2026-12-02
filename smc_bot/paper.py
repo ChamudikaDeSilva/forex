@@ -8,6 +8,8 @@ Total R-multiples, and Expectancy without risking real capital.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from math import isfinite
@@ -16,6 +18,16 @@ from typing import Any
 
 from .broker import format_price
 from .models import Signal
+
+
+def _parse_iso(stamp: str | None) -> datetime | None:
+    if not stamp:
+        return None
+    try:
+        dt = datetime.fromisoformat(stamp)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -41,6 +53,7 @@ class PaperPosition:
     classification: str = "PRO_TREND"
     initial_stop: float | None = None
     is_break_even: bool = False
+    expires: str | None = None
 
     def __post_init__(self) -> None:
         if self.initial_stop is None:
@@ -80,7 +93,16 @@ class PaperTrader:
                 "balance": self.balance,
                 "positions": [asdict(p) for p in self.positions],
             }
-            self.state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            handle, temporary = tempfile.mkstemp(prefix=f".{self.state_file.name}.", dir=self.state_file.parent)
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as file:
+                    json.dump(data, file, indent=2)
+                    file.flush()
+                os.replace(temporary, self.state_file)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
         except Exception:
             pass
 
@@ -168,11 +190,12 @@ class PaperTrader:
         trades = []
         for p in self.positions:
             if p.status == "OPEN":
+                signed = p.units if p.side == "buy" else -p.units
                 trades.append({
                     "id": p.id,
                     "instrument": p.pair,
-                    "currentUnits": str(p.units),
-                    "price": str(p.entry),
+                    "currentUnits": str(signed),
+                    "price": format_price(p.pair, p.entry),
                     "unrealizedPL": "0.0",
                 })
         return trades
@@ -182,11 +205,12 @@ class PaperTrader:
         orders = []
         for p in self.positions:
             if p.status == "PENDING":
+                signed = p.units if p.side == "buy" else -p.units
                 orders.append({
                     "id": p.id,
                     "instrument": p.pair,
-                    "units": str(p.units),
-                    "price": str(p.entry),
+                    "units": str(signed),
+                    "price": format_price(p.pair, p.entry),
                     "type": "LIMIT",
                 })
         return orders
@@ -231,12 +255,20 @@ class PaperTrader:
             classification=getattr(signal, "classification", "PRO_TREND"),
             initial_stop=signal.stop,
             is_break_even=False,
+            expires=signal.expires.isoformat(),
         )
         self.positions.append(pos)
         self.save()
         return pos
 
-    def on_candle(self, pair: str, candle_high: float, candle_low: float, candle_time: datetime) -> list[dict[str, Any]]:
+    def on_candle(
+        self,
+        pair: str,
+        candle_high: float,
+        candle_low: float,
+        candle_time: datetime,
+        candle_open: float | None = None,
+    ) -> list[dict[str, Any]]:
         """Evaluate open & pending paper orders against incoming price action."""
         events: list[dict[str, Any]] = []
 
@@ -245,16 +277,46 @@ class PaperTrader:
                 continue
 
             buying = p.side == "buy"
+            just_filled = False
 
-            # 1. Check if pending order gets filled
+            # 1. Check if pending order gets filled, expired, or invalidated
             if p.status == "PENDING":
+                setup_dt = _parse_iso(p.setup_time)
+                if setup_dt is not None and candle_time < setup_dt:
+                    continue
+
+                expires_dt = _parse_iso(p.expires)
+                if expires_dt is not None and candle_time > expires_dt:
+                    p.status = "EXPIRED"
+                    p.closed_time = candle_time.isoformat()
+                    p.close_reason = "Setup expired before limit fill"
+                    events.append({"type": "EXPIRED", "position": p})
+                    continue
+
+                if candle_open is not None:
+                    gap_through = candle_open < p.entry if buying else candle_open > p.entry
+                    if gap_through:
+                        p.status = "CANCELLED"
+                        p.closed_time = candle_time.isoformat()
+                        p.close_reason = "Candle opened beyond entry before fill"
+                        events.append({"type": "CANCELLED", "position": p})
+                        continue
+
+                stop_first = candle_low <= p.stop if buying else candle_high >= p.stop
                 touched_entry = candle_low <= p.entry if buying else candle_high >= p.entry
+                if stop_first and not touched_entry:
+                    p.status = "CANCELLED"
+                    p.closed_time = candle_time.isoformat()
+                    p.close_reason = "Stop touched before limit fill"
+                    events.append({"type": "CANCELLED", "position": p})
+                    continue
                 if touched_entry:
                     p.status = "OPEN"
                     p.filled_time = candle_time.isoformat()
+                    just_filled = True
                     events.append({"type": "FILLED", "position": p})
 
-            # 2. Check open position: TP first, then Break-Even trigger, then SL
+            # 2. Check open position: TP first, then Break-Even trigger (only after fill bar), then SL
             if p.status == "OPEN":
                 hit_target = candle_high >= p.target if buying else candle_low <= p.target
                 if hit_target:
@@ -268,10 +330,10 @@ class PaperTrader:
                     events.append({"type": "CLOSED", "result": "WIN", "position": p})
                     continue
 
-                # Check for +1.0R Break-Even trigger
+                # Check for +1.0R Break-Even trigger on subsequent bars (avoid same-bar BE ambiguity)
                 init_stop = p.initial_stop if p.initial_stop is not None else p.stop
                 r_dist = abs(p.entry - init_stop)
-                if not p.is_break_even and r_dist > 0:
+                if not just_filled and not p.is_break_even and r_dist > 0:
                     reached_1r = (candle_high >= p.entry + r_dist) if buying else (candle_low <= p.entry - r_dist)
                     if reached_1r:
                         p.stop = p.entry

@@ -71,8 +71,12 @@ def scan(
     config: Config,
     timeframe: str,
     bias_at: Callable[[datetime], str],
+    pair: str = "EUR_USD",
 ) -> list[Signal]:
     """Scan closed candles for sweep → structure break → FVG → retracement.
+
+    When ``config.quality == 'wyckoff'``, delegates to the Wyckoff Phase C/D +
+    Effort-vs-Result scanner in ``wyckoff.py``.
 
     ``bias_at(close_time)`` must use only H1/H4/D candles closed by that time;
     unanimous bullish/bearish alignment enables the corresponding direction.
@@ -85,6 +89,10 @@ def scan(
     An opening gap beyond entry also cancels it. The Nth eligible candle can
     still retest; otherwise an expiry event is emitted at that candle's close.
     """
+    if config.quality == "wyckoff":
+        from .wyckoff import wyckoff_scan
+
+        return wyckoff_scan(candles, config, timeframe, bias_at, pair=pair)
     _validate_order(candles)
     interval = duration(timeframe)
     window = config.swing_window

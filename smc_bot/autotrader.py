@@ -45,7 +45,7 @@ class AutoTrader:
         paper_trader: PaperTrader | None = None,
         trend_timeframes: list[str] | tuple[str, ...] | None = None,
         engine: str = "hierarchical",
-        quality: str = "high",
+        quality: str = "wyckoff",
     ):
         self.broker = broker
         self.telegram_client = telegram_client
@@ -74,7 +74,7 @@ class AutoTrader:
     def handle_signal(self, signal: Signal, pair: str, timeframe: str) -> None:
         """React to strategy signal: place/cancel orders and notify Telegram."""
         sig_key = f"{pair}:{timeframe}:{signal.setup_time.isoformat()}:{signal.side}"
-        digits = 2 if pair == "XAU_USD" else 5
+        quality_label = getattr(self, "quality", "wyckoff")
 
         if signal.kind == "setup":
             # Guard: Prevent duplicate positions on the same pair and timeframe
@@ -133,9 +133,19 @@ class AutoTrader:
 
             side_emoji = "🟢" if signal.side == "buy" else "🔴"
             action = f"{signal.side.upper()} LIMIT"
-            type_icon = "🚀" if classification == "PRO_TREND" else ("🔄" if classification == "RETRACEMENT" else "🎯")
-            risk_label = "Full 1.0x Risk" if risk_factor >= 1.0 else "Half 0.5x Risk (Retracement)"
+            type_icon = (
+                "🏛️"
+                if classification == "WYCKOFF_RANGE"
+                else ("🚀" if classification == "PRO_TREND" else ("🔄" if classification == "RETRACEMENT" else "🎯"))
+            )
+            if risk_factor >= 1.0:
+                risk_label = "Full 1.0x Risk"
+            elif risk_factor <= 0.5:
+                risk_label = "Half 0.5x Risk (Retracement)"
+            else:
+                risk_label = f"{risk_factor:.2f}x Risk (Range)"
             poi_line = f"• <b>Anchor POI:</b> <code>{format_price(pair, poi_target)}</code>\n" if poi_target else ""
+            zone_label = "LPS / Zone" if quality_label == "wyckoff" else "FVG Range"
 
             msg = (
                 f"{type_icon} <b>SMC SETUP: {pair} ({timeframe})</b>\n"
@@ -146,7 +156,7 @@ class AutoTrader:
                 f"• <b>Stop Loss:</b> <code>{format_price(pair, signal.stop)}</code>\n"
                 f"• <b>Take Profit:</b> <code>{format_price(pair, signal.target)}</code>\n"
                 f"{poi_line}"
-                f"• <b>FVG Range:</b> {format_price(pair, signal.gap_low)} – {format_price(pair, signal.gap_high)}\n"
+                f"• <b>{zone_label}:</b> {format_price(pair, signal.gap_low)} – {format_price(pair, signal.gap_high)}\n"
                 f"• <b>Position Size:</b> {units_text}\n"
                 f"• <b>Planned Risk:</b> ${risk_usd:,.2f} ({effective_risk_pct:.2f}%)\n"
                 f"• <b>Status:</b> {order_status}\n"
@@ -194,6 +204,101 @@ class AutoTrader:
             self.send_alert(msg)
 
 
+def _resolve_stream_config(
+    pair: str,
+    timeframe: str,
+    quality: str,
+    swing_window: int,
+    reward_risk: float,
+    sweep_bars: int,
+    entry_bars: int,
+    fx_buffer: float,
+    gold_buffer: float,
+    fx_gap: float,
+    gold_gap: float,
+) -> Config:
+    """Resolve instrument- and timeframe-appropriate Config without cross-asset bleed."""
+    is_gold = pair == "XAU_USD"
+    is_standard_fx = pair not in ("XAU_USD", "XAG_USD") and "JPY" not in pair
+    is_m1 = timeframe == "M1"
+
+    overrides: dict[str, object] = {
+        "swing_window": swing_window,
+        "reward_risk": reward_risk,
+        "sweep_timeout": sweep_bars if is_m1 or sweep_bars != 24 else 12,
+        "entry_timeout": entry_bars if is_m1 or entry_bars != 24 else 12,
+    }
+    if is_gold:
+        if gold_buffer not in (0.1, 0.15):
+            overrides["stop_buffer"] = gold_buffer
+        if gold_gap not in (0.05, 0.15):
+            overrides["min_gap"] = gold_gap
+    elif is_standard_fx:
+        if fx_buffer not in (0.0001, 0.00015):
+            overrides["stop_buffer"] = fx_buffer
+        if is_m1 and fx_gap == 0.00002:
+            overrides["min_gap"] = 0.00002
+        elif fx_gap not in (0.00005, 0.00008, 0.00002):
+            overrides["min_gap"] = fx_gap
+
+    return config_for(pair, quality=quality, **overrides)
+
+
+def _dispatch_paper_events(trader: AutoTrader, resolved: list[dict[str, Any]]) -> None:
+    """Send Telegram notifications and console logs for resolved paper trading events."""
+    if not trader.paper_trader:
+        return
+    for ev in resolved:
+        ev_type = ev.get("type")
+        pos = ev["position"]
+        if ev_type == "FILLED":
+            fill_msg = (
+                f"📬 <b>SMC PAPER ORDER FILLED: {pos.pair} ({pos.timeframe})</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>Side:</b> {pos.side.upper()}\n"
+                f"• <b>Fill Price:</b> <code>{format_price(pos.pair, pos.entry)}</code>\n"
+                f"• <b>Target:</b> <code>{format_price(pos.pair, pos.target)}</code>\n"
+                f"• <b>Stop:</b> <code>{format_price(pos.pair, pos.stop)}</code>\n"
+                f"Position is now OPEN and actively tracking TP/SL (Auto BE @ +1.0R)."
+            )
+            trader.send_alert(fill_msg)
+            print(f"[{pos.pair}] {pos.timeframe} PAPER ORDER FILLED @ {format_price(pos.pair, pos.entry)}")
+        elif ev_type == "BREAK_EVEN":
+            be_msg = (
+                f"🛡️ <b>SMC BREAK-EVEN ACTIVATED: {pos.pair} ({pos.timeframe})</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>Trigger:</b> Profit reached +1.0R!\n"
+                f"• <b>Action:</b> Stop Loss moved to Entry (<code>{format_price(pos.pair, pos.entry)}</code>)\n"
+                f"• <b>Status:</b> Position is now 100% <b>RISK-FREE</b>."
+            )
+            trader.send_alert(be_msg)
+            print(f"[{pos.pair}] {pos.timeframe} BREAK-EVEN ACTIVATED @ {format_price(pos.pair, pos.entry)}")
+        elif ev_type in ("EXPIRED", "CANCELLED"):
+            icon = "⏳" if ev_type == "EXPIRED" else "❌"
+            msg = (
+                f"{icon} <b>PAPER ORDER {ev_type}: {pos.pair} ({pos.timeframe})</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>Reason:</b> {pos.close_reason}"
+            )
+            trader.send_alert(msg)
+            print(f"[{pos.pair}] {pos.timeframe} PAPER ORDER {ev_type}: {pos.close_reason}")
+        elif ev_type == "CLOSED":
+            res = ev["result"]
+            icon = "🎯" if res == "WIN" else ("🛡️" if res == "BREAK_EVEN" else "🛑")
+            exit_str = format_price(pos.pair, pos.close_price) if pos.close_price is not None else "N/A"
+            msg = (
+                f"{icon} <b>SMC PAPER TRADE RESOLVED: {pos.pair} ({pos.timeframe})</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>Outcome:</b> <b>{res.replace('_', ' ')}</b>\n"
+                f"• <b>Realized:</b> {pos.realized_r:+.1f}R (${pos.realized_pnl:+,.2f})\n"
+                f"• <b>Exit Price:</b> <code>{exit_str}</code>\n"
+                f"• <b>Reason:</b> {pos.close_reason}\n"
+                f"• <b>Paper Balance:</b> ${trader.paper_trader.balance:,.2f}\n\n"
+                f"Type /stats to see overall win rate and profit factor."
+            )
+            trader.send_alert(msg)
+
+
 def run_autotrader(
     broker: OandaBroker | None,
     feed: OandaFeed,
@@ -205,7 +310,7 @@ def run_autotrader(
     risk_pct: float = 1.0,
     interval: float = 30.0,
     swing_window: int = 2,
-    reward_risk: float = 2.0,
+    reward_risk: float = 1.8,
     sweep_bars: int = 12,
     entry_bars: int = 12,
     fx_buffer: float = 0.0001,
@@ -219,7 +324,7 @@ def run_autotrader(
     intraday_trend: bool = False,
     trend_timeframes: list[str] | tuple[str, ...] | None = None,
     engine: str = "hierarchical",
-    quality: str = "high",
+    quality: str = "wyckoff",
 ) -> int:
     """Main execution loop for scanning and trading."""
     trend_frames: tuple[str, ...]
@@ -250,6 +355,11 @@ def run_autotrader(
         quality=quality,
     )
 
+    quality_banner = (
+        "🏛️ Wyckoff + SMC Hybrid"
+        if quality == "wyckoff"
+        else ("💎 High Conviction" if quality == "high" else "Standard")
+    )
     controller: TelegramController | None = None
     if telegram_client and telegram_chat_id:
         controller = TelegramController(
@@ -261,7 +371,7 @@ def run_autotrader(
         trader.send_alert(
             f"🚀 <b>Forex SMC Auto-Trader Started</b>\n"
             f"• <b>Engine:</b> {engine.replace('_', ' ').title()}\n"
-            f"• <b>Quality Filter:</b> {'💎 High Conviction' if quality == 'high' else 'Standard'}\n"
+            f"• <b>Quality Filter:</b> {quality_banner}\n"
             f"• <b>Pairs:</b> {', '.join(pairs)}\n"
             f"• <b>Timeframes:</b> {', '.join(timeframes)}\n"
             f"• <b>Trend Filter:</b> {', '.join(trend_frames) if trend_frames else 'Standalone Blueprint'}\n"
@@ -281,17 +391,6 @@ def run_autotrader(
             started = time.monotonic()
             for pair in pairs:
                 try:
-                    gold = pair == "XAU_USD"
-                    cfg = config_for(
-                        pair,
-                        quality=quality,
-                        swing_window=swing_window,
-                        reward_risk=reward_risk,
-                        sweep_timeout=sweep_bars,
-                        entry_timeout=entry_bars,
-                        stop_buffer=gold_buffer if gold else fx_buffer,
-                        min_gap=gold_gap if gold else fx_gap,
-                    )
                     bundle = feed.bundle(pair, tuple(timeframes), trend_timeframes=trend_frames if trend_frames else None)
 
                     detector: HierarchicalRegimeDetector | None = None
@@ -335,7 +434,33 @@ def run_autotrader(
                         if checkpoint is not None and latest <= checkpoint:
                             continue
 
-                        events = scan(candles, cfg, tf, bias_fn)
+                        # 1. Resolve existing paper orders on newly closed bar BEFORE emitting new setups
+                        if trader.paper_trader:
+                            last_bar = candles[-1]
+                            resolved = trader.paper_trader.on_candle(
+                                pair,
+                                last_bar.high,
+                                last_bar.low,
+                                last_bar.time,
+                                candle_open=last_bar.open,
+                            )
+                            _dispatch_paper_events(trader, resolved)
+
+                        # 2. Scan for new closed-candle setups
+                        cfg = _resolve_stream_config(
+                            pair,
+                            tf,
+                            quality,
+                            swing_window,
+                            reward_risk,
+                            sweep_bars,
+                            entry_bars,
+                            fx_buffer,
+                            gold_buffer,
+                            fx_gap,
+                            gold_gap,
+                        )
+                        events = scan(candles, cfg, tf, bias_fn, pair=pair)
                         now = datetime.now(timezone.utc)
                         if checkpoint is None:
                             # Initial stream warmup: mark current latest candle so only new closed bars trade
@@ -346,50 +471,6 @@ def run_autotrader(
                             for event in events:
                                 if event.time > checkpoint and event.time >= fresh:
                                     trader.handle_signal(event, pair, tf)
-
-                        if trader.paper_trader:
-                            last_bar = candles[-1]
-                            resolved = trader.paper_trader.on_candle(pair, last_bar.high, last_bar.low, last_bar.time)
-                            for ev in resolved:
-                                if ev.get("type") == "FILLED":
-                                    pos = ev["position"]
-                                    fill_msg = (
-                                        f"📬 <b>SMC PAPER ORDER FILLED: {pos.pair} ({pos.timeframe})</b>\n"
-                                        f"━━━━━━━━━━━━━━━━━━\n"
-                                        f"• <b>Side:</b> {pos.side.upper()}\n"
-                                        f"• <b>Fill Price:</b> <code>{format_price(pos.pair, pos.entry)}</code>\n"
-                                        f"• <b>Target:</b> <code>{format_price(pos.pair, pos.target)}</code>\n"
-                                        f"• <b>Stop:</b> <code>{format_price(pos.pair, pos.stop)}</code>\n"
-                                        f"Position is now OPEN and actively tracking TP/SL (Auto BE @ +1.0R)."
-                                    )
-                                    trader.send_alert(fill_msg)
-                                    print(f"[{pos.pair}] {pos.timeframe} PAPER ORDER FILLED @ {format_price(pos.pair, pos.entry)}")
-                                elif ev.get("type") == "BREAK_EVEN":
-                                    pos = ev["position"]
-                                    be_msg = (
-                                        f"🛡️ <b>SMC BREAK-EVEN ACTIVATED: {pos.pair} ({pos.timeframe})</b>\n"
-                                        f"━━━━━━━━━━━━━━━━━━\n"
-                                        f"• <b>Trigger:</b> Profit reached +1.0R!\n"
-                                        f"• <b>Action:</b> Stop Loss moved to Entry (<code>{format_price(pos.pair, pos.entry)}</code>)\n"
-                                        f"• <b>Status:</b> Position is now 100% <b>RISK-FREE</b>."
-                                    )
-                                    trader.send_alert(be_msg)
-                                    print(f"[{pos.pair}] {pos.timeframe} BREAK-EVEN ACTIVATED @ {format_price(pos.pair, pos.entry)}")
-                                elif ev.get("type") == "CLOSED":
-                                    pos = ev["position"]
-                                    res = ev["result"]
-                                    icon = "🎯" if res == "WIN" else ("🛡️" if res == "BREAK_EVEN" else "🛑")
-                                    msg = (
-                                        f"{icon} <b>SMC PAPER TRADE RESOLVED: {pos.pair} ({pos.timeframe})</b>\n"
-                                        f"━━━━━━━━━━━━━━━━━━\n"
-                                        f"• <b>Outcome:</b> <b>{res.replace('_', ' ')}</b>\n"
-                                        f"• <b>Realized:</b> {pos.realized_r:+.1f}R (${pos.realized_pnl:+,.2f})\n"
-                                        f"• <b>Exit Price:</b> <code>{pos.close_price}</code>\n"
-                                        f"• <b>Reason:</b> {pos.close_reason}\n"
-                                        f"• <b>Paper Balance:</b> ${trader.paper_trader.balance:,.2f}\n\n"
-                                        f"Type /stats to see overall win rate and profit factor."
-                                    )
-                                    trader.send_alert(msg)
 
                         state.advance(f"{pair}:{tf}", latest)
 

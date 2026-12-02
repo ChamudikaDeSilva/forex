@@ -30,6 +30,7 @@ class Candle:
     high: float
     low: float
     close: float
+    volume: float = 0.0
 
     def __post_init__(self) -> None:
         if self.time.tzinfo is None or self.time.utcoffset() is None:
@@ -41,6 +42,8 @@ class Candle:
             raise ValueError("OHLC prices fall outside the candle's high/low")
         if self.low > self.high:
             raise ValueError("Candle low exceeds high")
+        if not isfinite(self.volume) or self.volume < 0:
+            raise ValueError("Candle volume must be finite and non-negative")
 
 
 @dataclass(frozen=True)
@@ -62,8 +65,8 @@ class Config:
             raise ValueError("Stop buffer must be positive and finite")
         if not isfinite(self.min_gap) or self.min_gap <= 0:
             raise ValueError("Minimum FVG size must be positive and finite")
-        if self.quality not in ("standard", "high"):
-            raise ValueError("Quality must be 'standard' or 'high'")
+        if self.quality not in ("standard", "high", "wyckoff"):
+            raise ValueError("Quality must be 'standard', 'high', or 'wyckoff'")
 
 
 def config_for(pair: str, quality: str = "standard", **overrides: object) -> Config:
@@ -71,7 +74,8 @@ def config_for(pair: str, quality: str = "standard", **overrides: object) -> Con
     is_silver = pair == "XAG_USD"
     is_jpy = "JPY" in pair
 
-    if overrides.get("quality") == "high" or (quality == "high" and "quality" not in overrides):
+    effective_quality = str(overrides.get("quality", quality))
+    if effective_quality in ("high", "wyckoff"):
         if is_gold:
             stop_buffer, min_gap = 0.15, 0.15
         elif is_silver:
@@ -83,9 +87,10 @@ def config_for(pair: str, quality: str = "standard", **overrides: object) -> Con
 
         values: dict[str, object] = {
             "swing_window": 3,
+            "reward_risk": 1.8 if effective_quality == "wyckoff" else 2.0,
             "stop_buffer": stop_buffer,
             "min_gap": min_gap,
-            "quality": "high",
+            "quality": effective_quality,
         }
     else:
         if is_gold:

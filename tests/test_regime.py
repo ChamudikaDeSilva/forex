@@ -92,6 +92,26 @@ class TestHierarchicalRegimeDetector(unittest.TestCase):
         self.assertEqual(regime.classification, "PRO_TREND")
         self.assertEqual(regime.risk_factor, 1.0)
 
+    def test_single_m15_trend_does_not_create_fake_expansion_when_htf_neutral(self):
+        m15_down = make_bearish_candles(self.base, timedelta(minutes=15))
+        flat_end = m15_down[-1].time
+        neutral_candles = [
+            make_candle(self.base + timedelta(hours=i + 1), 1.1, 1.1, 1.1, 1.1)
+            for i in range(6)
+        ]
+        # Make neutral_candles span beyond flat_end
+        neutral_h1 = [make_candle(flat_end, 1.1, 1.2, 1.0, 1.1)]
+        neutral_h4 = [make_candle(flat_end, 1.1, 1.2, 1.0, 1.1)]
+        neutral_d = [make_candle(flat_end, 1.1, 1.2, 1.0, 1.1)]
+        bundle = {"M15": m15_down, "H1": neutral_h1, "H4": neutral_h4, "D": neutral_d}
+
+        detector = HierarchicalRegimeDetector(bundle, swing_window=1)
+        regime = detector.evaluate_at(flat_end)
+        self.assertEqual(regime.macro_bias, "neutral")
+        self.assertEqual(regime.intermediate_bias, "neutral")
+        self.assertEqual(regime.phase, "CONSOLIDATION")
+        self.assertEqual(regime.active_side, "none")
+
 
 if __name__ == "__main__":
     unittest.main()

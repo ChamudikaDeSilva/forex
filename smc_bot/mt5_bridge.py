@@ -174,6 +174,7 @@ class MT5BridgeServer:
                                         high=float(r["high"]),
                                         low=float(r["low"]),
                                         close=float(r["close"]),
+                                        volume=float(r.get("tick_volume", r.get("volume", 0.0)) or 0.0),
                                     )
                                 )
                             except Exception:

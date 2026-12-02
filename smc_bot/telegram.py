@@ -238,8 +238,13 @@ class TelegramController:
         tfs = getattr(self.autotrader, "timeframes", ["M5", "M15"])
         trend_tfs = getattr(self.autotrader, "trend_timeframes", ["H1", "H4", "D"])
         engine = getattr(self.autotrader, "engine", "hierarchical").replace("_", " ").title()
-        quality = getattr(self.autotrader, "quality", "high")
-        quality_str = "💎 High Conviction (Premium/Discount Gate)" if quality == "high" else "Standard"
+        quality = getattr(self.autotrader, "quality", "wyckoff")
+        if quality == "wyckoff":
+            quality_str = "🏛️ Wyckoff + SMC Hybrid (Phase C/D + Effort)"
+        elif quality == "high":
+            quality_str = "💎 High Conviction (Premium/Discount Gate)"
+        else:
+            quality_str = "Standard"
 
         msg = (
             f"🤖 <b>Bot Status</b>\n"
@@ -302,11 +307,13 @@ class TelegramController:
                     tid = t.get("id")
                     inst = t.get("instrument")
                     units = t.get("currentUnits")
-                    side = "BUY" if float(units or 0) > 0 else "SELL"
+                    units_val = float(units or 0)
+                    side = "BUY" if units_val >= 0 else "SELL"
+                    size_str = f"{abs(units_val):.2f} lots" if 0 < abs(units_val) < 100 else f"{abs(units_val):.0f}u"
                     price = t.get("price")
                     pl = float(t.get("unrealizedPL", 0.0))
                     pl_icon = "🟢" if pl >= 0 else "🔴"
-                    lines.append(f"• #{tid} <b>{inst}</b> {side} {abs(float(units or 0)):.0f}u @ {price} | {pl_icon} ${pl:+,.2f}")
+                    lines.append(f"• #{tid} <b>{inst}</b> {side} {size_str} @ {price} | {pl_icon} ${pl:+,.2f}")
                 lines.append("")
 
             if orders:
@@ -316,9 +323,11 @@ class TelegramController:
                     inst = o.get("instrument")
                     typ = o.get("type")
                     units = o.get("units")
-                    side = "BUY" if float(units or 0) > 0 else "SELL"
+                    units_val = float(units or 0)
+                    side = "BUY" if units_val >= 0 else "SELL"
+                    size_str = f"{abs(units_val):.2f} lots" if 0 < abs(units_val) < 100 else f"{abs(units_val):.0f}u"
                     price = o.get("price")
-                    lines.append(f"• #{oid} <b>{inst}</b> {typ} {side} {abs(float(units or 0)):.0f}u @ {price}")
+                    lines.append(f"• #{oid} <b>{inst}</b> {typ} {side} {size_str} @ {price}")
 
         self.client.send_message(chat_id, "\n".join(lines))
 

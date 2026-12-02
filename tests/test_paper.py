@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import tempfile
 import unittest
@@ -187,6 +187,66 @@ class TestPaperTrader(unittest.TestCase):
         self.assertEqual(m["break_evens"], 1)
         self.assertEqual(m["losses"], 0)
         self.assertEqual(m["total_r"], 0.0)
+
+    def test_past_timestamp_cannot_fill_order_and_expiry_expires_zombie_orders(self):
+        now = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
+        sig = Signal(
+            kind="setup",
+            time=now,
+            setup_time=now,
+            side="buy",
+            entry=1.08500,
+            stop=1.08300,
+            target=1.08900,
+            gap_low=1.08450,
+            gap_high=1.08550,
+            expires=now + timedelta(minutes=60),
+            reason="Confirmed setup",
+        )
+        pos = self.trader.on_setup(sig, "EUR_USD", "M5")
+
+        # Candle timestamp strictly BEFORE setup_time must be ignored
+        past_events = self.trader.on_candle(
+            "EUR_USD", candle_high=1.08600, candle_low=1.08450, candle_time=now - timedelta(minutes=2)
+        )
+        self.assertEqual(past_events, [])
+        self.assertEqual(pos.status, "PENDING")
+
+        # Candle timestamp strictly AFTER expires must mark EXPIRED instead of zombie filling
+        exp_events = self.trader.on_candle(
+            "EUR_USD", candle_high=1.08600, candle_low=1.08450, candle_time=now + timedelta(minutes=65)
+        )
+        self.assertEqual(len(exp_events), 1)
+        self.assertEqual(exp_events[0]["type"], "EXPIRED")
+        self.assertEqual(pos.status, "EXPIRED")
+
+    def test_same_bar_fill_does_not_immediately_trigger_be_wipeout(self):
+        now = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
+        sig = Signal(
+            kind="setup",
+            time=now,
+            setup_time=now,
+            side="sell",
+            entry=1.08500,
+            stop=1.08700,
+            target=1.08100,
+            gap_low=1.08450,
+            gap_high=1.08550,
+            expires=now + timedelta(minutes=60),
+            reason="Confirmed setup",
+        )
+        pos = self.trader.on_setup(sig, "EUR_USD", "M1")
+
+        # Volatile candle touches both entry (1.0850) and +1R (1.0830) on fill bar -> stays OPEN, not BE closed!
+        events = self.trader.on_candle(
+            "EUR_USD", candle_high=1.08550, candle_low=1.08250, candle_time=now + timedelta(minutes=1)
+        )
+        self.assertEqual([e["type"] for e in events], ["FILLED"])
+        self.assertEqual(pos.status, "OPEN")
+        self.assertFalse(pos.is_break_even)
+        # Signed negative units preserved for open SELL in get_open_trades
+        open_trades = self.trader.get_open_trades()
+        self.assertLess(float(open_trades[0]["currentUnits"]), 0.0)
 
 
 if __name__ == "__main__":

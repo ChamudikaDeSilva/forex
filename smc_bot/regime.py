@@ -54,7 +54,7 @@ class HierarchicalRegimeDetector:
             if not times:
                 raise ValueError(f"HierarchicalRegimeDetector requires candles for {tf}")
 
-    @lru_cache(maxsize=2048)
+    @lru_cache(maxsize=16384)
     def _bias_of(self, tf: str, count: int) -> str:
         candles = self.bundle[tf][:count]
         return structure_bias(candles, self.swing_window)
@@ -65,16 +65,27 @@ class HierarchicalRegimeDetector:
             return "neutral"
         return self._bias_of(tf, count)
 
+    def tf_bias(self, tf: str, time: datetime) -> str:
+        """Public helper returning structural bias of a configured timeframe at ``time``."""
+        if tf not in self.times:
+            return "neutral"
+        return self._get_tf_bias(tf, time)
+
     def _combined_bias(self, timeframes: tuple[str, ...], time: datetime) -> str:
-        biases = {self._get_tf_bias(tf, time) for tf in timeframes}
-        if biases == {"bullish"}:
+        biases = {tf: self._get_tf_bias(tf, time) for tf in timeframes}
+        values = set(biases.values())
+        if values == {"bullish"}:
             return "bullish"
-        if biases == {"bearish"}:
+        if values == {"bearish"}:
             return "bearish"
-        # If one is trending and others are neutral, follow the trending timeframe
-        trending = biases - {"neutral"}
+        # If one higher/anchor timeframe is trending and others are neutral, follow it.
+        # Do not let noisy M15 alone hijack an intermediate regime when H1 is neutral.
+        trending = {tf: b for tf, b in biases.items() if b != "neutral"}
         if len(trending) == 1:
-            return trending.pop()
+            only_tf, only_bias = next(iter(trending.items()))
+            if only_tf == "M15" and len(timeframes) > 1:
+                return "neutral"
+            return only_bias
         return "neutral"
 
     def _find_equilibrium_and_poi(

@@ -62,15 +62,16 @@ def status(message: str, json_output: bool = False) -> None:
 
 def configuration(args: argparse.Namespace, pair: str) -> Config:
     gold = pair == "XAU_USD"
-    quality = getattr(args, "quality", "high")
+    quality = getattr(args, "quality", "wyckoff")
     swing_window = args.swing_window
-    if quality == "high" and swing_window == 2:
+    if quality in ("high", "wyckoff") and swing_window == 2:
         swing_window = 3
+    rr = args.rr if args.rr is not None else (1.8 if quality == "wyckoff" else 2.0)
     return config_for(
         pair,
         quality=quality,
         swing_window=swing_window,
-        reward_risk=args.rr,
+        reward_risk=rr,
         sweep_timeout=args.sweep_bars,
         entry_timeout=args.entry_bars,
         stop_buffer=args.gold_buffer if gold else args.fx_buffer,
@@ -154,7 +155,7 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pairs", nargs="+", choices=PAIRS, default=list(PAIRS))
     parser.add_argument("--timeframes", nargs="+", choices=("M1", "M5", "M15"), default=["M1", "M5"])
     parser.add_argument("--json", action="store_true", help="Print signal JSON lines; send status text to stderr")
-    parser.add_argument("--rr", type=float, default=2.0, help="Planned reward/risk ratio (default 2)")
+    parser.add_argument("--rr", type=float, default=None, help="Planned reward/risk ratio (default 1.8 for wyckoff, 2.0 otherwise)")
     parser.add_argument("--swing-window", type=int, default=2, help="Bars on each side confirming a swing")
     parser.add_argument("--sweep-bars", type=int, default=12, help="Bars allowed from sweep to structure break")
     parser.add_argument("--entry-bars", type=int, default=12, help="Completed bars allowed for an FVG retracement")
@@ -164,9 +165,9 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--gold-gap", type=float, default=0.05, help="Minimum gold FVG width in dollars")
     parser.add_argument(
         "--quality",
-        choices=("high", "standard"),
-        default="high",
-        help="Quality filter: high (Premium/Discount gate, 3-bar swing window, healthy displacement) or standard",
+        choices=("wyckoff", "high", "standard"),
+        default="wyckoff",
+        help="Quality filter: wyckoff (Phase C Spring/UTAD + SOS/SOW + Effort, default), high (Premium/Discount gate), or standard",
     )
 
 
@@ -275,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
             tg_chat_id = (args.telegram_chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
             tg_client = TelegramClient(tg_token) if tg_token else None
 
-            quality = getattr(args, "quality", "high")
+            quality = getattr(args, "quality", "wyckoff")
             sweep_bars = args.sweep_bars
             entry_bars = args.entry_bars
             fx_gap = args.fx_gap
@@ -283,8 +284,9 @@ def main(argv: list[str] | None = None) -> int:
             fx_buffer = args.fx_buffer
             gold_buffer = args.gold_buffer
             swing_window = args.swing_window
+            reward_risk = args.rr if args.rr is not None else (1.8 if quality == "wyckoff" else 2.0)
 
-            if quality == "high":
+            if quality in ("high", "wyckoff"):
                 if swing_window == 2:
                     swing_window = 3
                 if fx_gap == 0.00005:
@@ -314,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
                 risk_pct=args.risk_pct,
                 interval=args.interval,
                 swing_window=swing_window,
-                reward_risk=args.rr,
+                reward_risk=reward_risk,
                 sweep_bars=sweep_bars,
                 entry_bars=entry_bars,
                 fx_buffer=fx_buffer,

@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import unittest
 from unittest.mock import MagicMock
 
-from smc_bot.autotrader import AutoTrader
+from smc_bot.autotrader import AutoTrader, _resolve_stream_config
 from smc_bot.models import Signal
 
 
@@ -129,6 +129,25 @@ class TestAutoTrader(unittest.TestCase):
         self.telegram.send_message.assert_called_once()
         msg_text = self.telegram.send_message.call_args[0][1]
         self.assertIn("Simulated (Dry Run", msg_text)
+
+    def test_resolve_stream_config_prevents_silver_jpy_and_m5_bleed(self):
+        # Even when M1 CLI tuning passes fx_gap=0.00002 & sweep=24, XAG_USD, USD_JPY, and EUR_USD M5 stay protected!
+        silver_m5 = _resolve_stream_config("XAG_USD", "M5", "wyckoff", 3, 1.8, 24, 24, 0.00015, 0.15, 0.00002, 0.15)
+        self.assertEqual(silver_m5.stop_buffer, 0.05)
+        self.assertEqual(silver_m5.min_gap, 0.03)
+        self.assertEqual(silver_m5.sweep_timeout, 12)
+
+        jpy_m5 = _resolve_stream_config("USD_JPY", "M5", "wyckoff", 3, 1.8, 24, 24, 0.00015, 0.15, 0.00002, 0.15)
+        self.assertEqual(jpy_m5.stop_buffer, 0.015)
+        self.assertEqual(jpy_m5.min_gap, 0.008)
+
+        eur_m5 = _resolve_stream_config("EUR_USD", "M5", "wyckoff", 3, 1.8, 24, 24, 0.00015, 0.15, 0.00002, 0.15)
+        self.assertEqual(eur_m5.min_gap, 0.00008)
+        self.assertEqual(eur_m5.entry_timeout, 12)
+
+        eur_m1 = _resolve_stream_config("EUR_USD", "M1", "wyckoff", 3, 1.8, 24, 24, 0.00015, 0.15, 0.00002, 0.15)
+        self.assertEqual(eur_m1.min_gap, 0.00002)
+        self.assertEqual(eur_m1.entry_timeout, 24)
 
 
 if __name__ == "__main__":

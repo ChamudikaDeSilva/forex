@@ -125,10 +125,12 @@ class OandaFeed:
                 if start.tzinfo is None or start.utcoffset() is None:
                     raise ValueError("candle timestamp must include a timezone")
                 mid = row["mid"]
+                volume = float(row.get("volume", 0.0) or 0.0)
                 candle = Candle(
                     time=start.astimezone(timezone.utc) + duration(timeframe),
                     open=float(mid["o"]), high=float(mid["h"]),
                     low=float(mid["l"]), close=float(mid["c"]),
+                    volume=volume,
                 )
                 if candles and candle.time <= candles[-1].time:
                     raise ValueError("candle close times must be strictly increasing and unique")
@@ -313,6 +315,7 @@ class YahooFeed:
         highs = quotes.get("high", [])
         lows = quotes.get("low", [])
         closes = quotes.get("close", [])
+        volumes = quotes.get("volume", [])
 
         candles: list[Candle] = []
         now = datetime.now(timezone.utc)
@@ -322,6 +325,8 @@ class YahooFeed:
             o, h, l, c = opens[i], highs[i], lows[i], closes[i]
             if None in (o, h, l, c):
                 continue
+            v_raw = volumes[i] if i < len(volumes) else None
+            v = float(v_raw) if (v_raw is not None and float(v_raw) >= 0) else 0.0
             bucket_ts = (timestamps[i] // interval_sec) * interval_sec if timeframe != "D" else timestamps[i]
             close_time = datetime.fromtimestamp(bucket_ts, tz=timezone.utc) + delta
             if close_time > now:
@@ -334,6 +339,7 @@ class YahooFeed:
                     high=float(h),
                     low=float(l),
                     close=float(c),
+                    volume=v,
                 )
                 if candles and candle.time <= candles[-1].time:
                     continue
@@ -374,6 +380,7 @@ class YahooFeed:
                     high=max(b.high for b in bars),
                     low=min(b.low for b in bars),
                     close=bars[-1].close,
+                    volume=sum(b.volume for b in bars),
                 )
             )
         return h4_candles
@@ -398,14 +405,16 @@ def load_csv(path: Path) -> list[Candle]:
     candles: list[Candle] = []
     with path.open("r", encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
-        if reader.fieldnames != list(CSV_FIELDS):
+        has_volume = reader.fieldnames == [*CSV_FIELDS, "volume"]
+        if reader.fieldnames != list(CSV_FIELDS) and not has_volume:
             raise ValueError(
                 f"{path}: row 1: expected CSV header {','.join(CSV_FIELDS)}"
             )
+        expected_fields = (*CSV_FIELDS, "volume") if has_volume else CSV_FIELDS
         for row in reader:
             row_number = reader.line_num
             try:
-                if None in row or any(row[field] is None for field in CSV_FIELDS):
+                if None in row or any(row[field] is None for field in expected_fields):
                     raise ValueError("expected exactly five CSV columns")
                 timestamp = datetime.fromisoformat(row["time"].strip().replace("Z", "+00:00"))
                 if timestamp.tzinfo is None or timestamp.utcoffset() is None:
@@ -416,6 +425,7 @@ def load_csv(path: Path) -> list[Candle]:
                     high=float(row["high"]),
                     low=float(row["low"]),
                     close=float(row["close"]),
+                    volume=float(row["volume"]) if has_volume else 0.0,
                 )
                 if candles and candle.time <= candles[-1].time:
                     raise ValueError("candle close times must be strictly increasing and unique")
