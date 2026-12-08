@@ -238,8 +238,10 @@ class TelegramController:
         tfs = getattr(self.autotrader, "timeframes", ["M5", "M15"])
         trend_tfs = getattr(self.autotrader, "trend_timeframes", ["H1", "H4", "D"])
         engine = getattr(self.autotrader, "engine", "hierarchical").replace("_", " ").title()
-        quality = getattr(self.autotrader, "quality", "wyckoff")
-        if quality == "wyckoff":
+        quality = getattr(self.autotrader, "quality", "institutional")
+        if quality == "institutional":
+            quality_str = "🏦 Institutional Sweep + Order Block (Discount + Spread/ATR Gate)"
+        elif quality == "wyckoff":
             quality_str = "🏛️ Wyckoff + SMC Hybrid (Phase C/D + Effort)"
         elif quality == "high":
             quality_str = "💎 High Conviction (Premium/Discount Gate)"

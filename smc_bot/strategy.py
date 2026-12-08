@@ -89,6 +89,10 @@ def scan(
     An opening gap beyond entry also cancels it. The Nth eligible candle can
     still retest; otherwise an expiry event is emitted at that candle's close.
     """
+    if config.quality == "institutional":
+        from .institutional import institutional_scan
+
+        return institutional_scan(candles, config, timeframe, bias_at, pair=pair)
     if config.quality == "wyckoff":
         from .wyckoff import wyckoff_scan
 
@@ -198,7 +202,12 @@ def scan(
                             elif not buying and poi_target < entry:
                                 target = max(target, poi_target)
 
-                        if target > 0:
+                        min_rr = min(1.0, config.reward_risk)
+                        valid_rr = (
+                            config.quality != "high"
+                            or abs(target - entry) >= risk * min_rr * (1.0 - 1e-9)
+                        )
+                        if target > 0 and valid_rr:
                             plan = Signal(
                                 kind="setup", time=candle.time, setup_time=candle.time,
                                 side=candidate.side, entry=entry, stop=candidate.stop,

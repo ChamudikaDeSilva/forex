@@ -53,11 +53,103 @@ class HierarchicalRegimeDetector:
         for tf, times in self.times.items():
             if not times:
                 raise ValueError(f"HierarchicalRegimeDetector requires candles for {tf}")
+        self._precomputed_bias: dict[str, list[str]] = {
+            tf: self._build_bias_series(bundle[tf], self.swing_window) for tf in all_tfs
+        }
 
-    @lru_cache(maxsize=16384)
+    @staticmethod
+    def _build_bias_series(candles: list[Candle], swing_window: int) -> list[str]:
+        """Precompute causal structural bias for every prefix count in O(N)."""
+        n = len(candles)
+        if n == 0:
+            return []
+
+        piv_hi_sw: list[float | None] = [None] * n
+        piv_lo_sw: list[float | None] = [None] * n
+        for i in range(swing_window, n - swing_window):
+            hi, lo = _pivot(candles, i, swing_window)
+            if hi is not None:
+                piv_hi_sw[i] = hi.price
+            if lo is not None:
+                piv_lo_sw[i] = lo.price
+
+        piv_hi_w1: list[float | None] = [None] * n
+        piv_lo_w1: list[float | None] = [None] * n
+        if swing_window > 1:
+            for i in range(1, n - 1):
+                hi, lo = _pivot(candles, i, 1)
+                if hi is not None:
+                    piv_hi_w1[i] = hi.price
+                if lo is not None:
+                    piv_lo_w1[i] = lo.price
+
+        highs: list[float] = []
+        lows: list[float] = []
+        w1_hi_idx: list[tuple[int, float]] = []
+        w1_lo_idx: list[tuple[int, float]] = []
+        series: list[str] = []
+
+        for count in range(1, n + 1):
+            idx_sw = count - 1 - swing_window
+            if idx_sw >= swing_window:
+                h_val = piv_hi_sw[idx_sw]
+                l_val = piv_lo_sw[idx_sw]
+                if h_val is not None:
+                    highs.append(h_val)
+                if l_val is not None:
+                    lows.append(l_val)
+
+            if swing_window > 1:
+                idx_w1 = count - 2
+                if idx_w1 >= 1:
+                    hw1 = piv_hi_w1[idx_w1]
+                    lw1 = piv_lo_w1[idx_w1]
+                    if hw1 is not None:
+                        w1_hi_idx.append((idx_w1, hw1))
+                    if lw1 is not None:
+                        w1_lo_idx.append((idx_w1, lw1))
+
+            if len(highs) >= 2 and len(lows) >= 2:
+                if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
+                    base = "bullish"
+                elif highs[-1] < highs[-2] and lows[-1] < lows[-2]:
+                    base = "bearish"
+                else:
+                    base = "neutral"
+            else:
+                base = "neutral"
+
+            if swing_window > 1 and base in ("bullish", "bearish") and count >= 6:
+                min_i = max(0, count - 40) + 1
+                fh: list[float] = []
+                for ix, p in reversed(w1_hi_idx):
+                    if ix < min_i:
+                        break
+                    fh.append(p)
+                    if len(fh) == 2:
+                        break
+                fl: list[float] = []
+                for ix, p in reversed(w1_lo_idx):
+                    if ix < min_i:
+                        break
+                    fl.append(p)
+                    if len(fl) == 2:
+                        break
+                if len(fh) == 2 and len(fl) == 2:
+                    if fh[0] > fh[1] and fl[0] > fl[1]:
+                        fast = "bullish"
+                    elif fh[0] < fh[1] and fl[0] < fl[1]:
+                        fast = "bearish"
+                    else:
+                        fast = "neutral"
+                    if (base == "bullish" and fast == "bearish") or (base == "bearish" and fast == "bullish"):
+                        base = "neutral"
+
+            series.append(base)
+        return series
+
     def _bias_of(self, tf: str, count: int) -> str:
-        candles = self.bundle[tf][:count]
-        return structure_bias(candles, self.swing_window)
+        return self._precomputed_bias[tf][count - 1]
 
     def _get_tf_bias(self, tf: str, time: datetime) -> str:
         count = bisect_right(self.times[tf], time)
@@ -117,8 +209,8 @@ class HierarchicalRegimeDetector:
 
         eq, poi, macro_range = self._find_equilibrium_and_poi(time, macro)
 
-        # 1. Pro-Trend Expansion (Macro and Intermediate agree)
-        if macro in ("bullish", "bearish") and intermediate == macro:
+        # 1. Pro-Trend Expansion / Pullback Continuation (Macro trending, Intermediate aligned or pausing neutral)
+        if macro in ("bullish", "bearish") and intermediate in (macro, "neutral"):
             return MarketRegime(
                 time=time,
                 macro_bias=macro,

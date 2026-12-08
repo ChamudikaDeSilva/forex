@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .broker import format_price
-from .models import Signal
+from .models import Signal, TIMEFRAMES, duration
 
 
 def _parse_iso(stamp: str | None) -> datetime | None:
@@ -68,11 +68,15 @@ class PaperTrader:
         initial_balance: float = 10000.0,
         risk_pct: float = 1.0,
         state_file: str | Path = "paper_trades.json",
+        be_trigger_r: float | None = 1.0,
+        be_offset_r: float = 0.0,
     ):
         self.initial_balance = initial_balance
         self.balance = initial_balance
         self.risk_pct = risk_pct
         self.state_file = Path(state_file)
+        self.be_trigger_r = be_trigger_r
+        self.be_offset_r = be_offset_r
         self.positions: list[PaperPosition] = []
         self._load()
 
@@ -268,12 +272,16 @@ class PaperTrader:
         candle_low: float,
         candle_time: datetime,
         candle_open: float | None = None,
+        timeframe: str | None = None,
     ) -> list[dict[str, Any]]:
         """Evaluate open & pending paper orders against incoming price action."""
         events: list[dict[str, Any]] = []
+        bar_span = duration(timeframe) if (timeframe and timeframe in TIMEFRAMES) else None
 
         for p in self.positions:
             if p.pair != pair:
+                continue
+            if timeframe is not None and p.timeframe != timeframe:
                 continue
 
             buying = p.side == "buy"
@@ -282,7 +290,8 @@ class PaperTrader:
             # 1. Check if pending order gets filled, expired, or invalidated
             if p.status == "PENDING":
                 setup_dt = _parse_iso(p.setup_time)
-                if setup_dt is not None and candle_time < setup_dt:
+                bar_start = candle_time - bar_span if bar_span is not None else candle_time
+                if setup_dt is not None and bar_start < setup_dt:
                     continue
 
                 expires_dt = _parse_iso(p.expires)
@@ -316,8 +325,38 @@ class PaperTrader:
                     just_filled = True
                     events.append({"type": "FILLED", "position": p})
 
-            # 2. Check open position: TP first, then Break-Even trigger (only after fill bar), then SL
+            # 2. Check open position conservatively: SL first, then TP, then Break-Even arming on surviving bars
             if p.status == "OPEN":
+                init_stop = p.initial_stop if p.initial_stop is not None else p.stop
+                r_dist = abs(p.entry - init_stop)
+
+                hit_stop = candle_low <= p.stop if buying else candle_high >= p.stop
+                if hit_stop:
+                    if p.is_break_even:
+                        locked_r = (
+                            ((p.stop - p.entry) if buying else (p.entry - p.stop)) / r_dist
+                            if r_dist > 0
+                            else 0.0
+                        )
+                        p.status = "BREAK_EVEN"
+                        p.realized_r = round(locked_r, 2)
+                        p.realized_pnl = round(p.risk_usd * locked_r, 2)
+                        p.close_price = p.stop
+                        p.closed_time = candle_time.isoformat()
+                        p.close_reason = f"Break-even stop triggered ({p.realized_r:+.2f}R / ${p.realized_pnl:+,.2f})"
+                        self.balance += p.realized_pnl
+                        events.append({"type": "CLOSED", "result": "BREAK_EVEN", "position": p})
+                    else:
+                        p.status = "LOSS"
+                        p.realized_r = -1.0
+                        p.realized_pnl = -p.risk_usd
+                        p.close_price = p.stop
+                        p.closed_time = candle_time.isoformat()
+                        p.close_reason = "Stop loss hit (-1.0R)"
+                        self.balance += p.realized_pnl
+                        events.append({"type": "CLOSED", "result": "LOSS", "position": p})
+                    continue
+
                 hit_target = candle_high >= p.target if buying else candle_low <= p.target
                 if hit_target:
                     p.status = "WIN"
@@ -330,35 +369,24 @@ class PaperTrader:
                     events.append({"type": "CLOSED", "result": "WIN", "position": p})
                     continue
 
-                # Check for +1.0R Break-Even trigger on subsequent bars (avoid same-bar BE ambiguity)
-                init_stop = p.initial_stop if p.initial_stop is not None else p.stop
-                r_dist = abs(p.entry - init_stop)
-                if not just_filled and not p.is_break_even and r_dist > 0:
-                    reached_1r = (candle_high >= p.entry + r_dist) if buying else (candle_low <= p.entry - r_dist)
-                    if reached_1r:
-                        p.stop = p.entry
+                # Arm Break-Even on subsequent surviving bars (prevents same-bar fill/stop ambiguity)
+                if (
+                    not just_filled
+                    and not p.is_break_even
+                    and self.be_trigger_r is not None
+                    and r_dist > 0
+                ):
+                    trig_dist = self.be_trigger_r * r_dist
+                    reached_be = (
+                        candle_high >= p.entry + trig_dist
+                        if buying
+                        else candle_low <= p.entry - trig_dist
+                    )
+                    if reached_be:
+                        lock_dist = self.be_offset_r * r_dist
+                        p.stop = (p.entry + lock_dist) if buying else (p.entry - lock_dist)
                         p.is_break_even = True
                         events.append({"type": "BREAK_EVEN", "position": p})
-
-                hit_stop = candle_low <= p.stop if buying else candle_high >= p.stop
-                if hit_stop:
-                    if p.is_break_even:
-                        p.status = "BREAK_EVEN"
-                        p.realized_r = 0.0
-                        p.realized_pnl = 0.0
-                        p.close_price = p.stop
-                        p.closed_time = candle_time.isoformat()
-                        p.close_reason = "Break-even stop triggered (+0.0R / $0.00)"
-                        events.append({"type": "CLOSED", "result": "BREAK_EVEN", "position": p})
-                    else:
-                        p.status = "LOSS"
-                        p.realized_r = -1.0
-                        p.realized_pnl = -p.risk_usd
-                        p.close_price = p.stop
-                        p.closed_time = candle_time.isoformat()
-                        p.close_reason = "Stop loss hit (-1.0R)"
-                        self.balance += p.realized_pnl
-                        events.append({"type": "CLOSED", "result": "LOSS", "position": p})
 
         if events:
             self.save()
@@ -385,8 +413,8 @@ class PaperTrader:
         total_trades = len(closed)
         win_rate = (len(wins) / total_trades * 100.0) if total_trades > 0 else 0.0
 
-        gross_profit = sum(p.realized_pnl for p in wins)
-        gross_loss = abs(sum(p.realized_pnl for p in losses))
+        gross_profit = sum(p.realized_pnl for p in closed if p.realized_pnl > 0)
+        gross_loss = abs(sum(p.realized_pnl for p in closed if p.realized_pnl < 0))
         profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (gross_profit if gross_profit > 0 else 1.0)
 
         total_r = sum(p.realized_r for p in closed)
@@ -405,11 +433,7 @@ class PaperTrader:
             if dd > max_dd:
                 max_dd = dd
 
-        # Expectancy = (Win% * AvgWinR) - (Loss% * AvgLossR)
-        avg_win_r = (sum(p.realized_r for p in wins) / len(wins)) if wins else 0.0
-        loss_rate = (len(losses) / total_trades) if total_trades > 0 else 0.0
-        win_rate_dec = (len(wins) / total_trades) if total_trades > 0 else 0.0
-        expectancy_r = (win_rate_dec * avg_win_r) - (loss_rate * 1.0)
+        expectancy_r = (total_r / total_trades) if total_trades > 0 else 0.0
 
         open_positions = [p for p in self.positions if p.status == "OPEN"]
         pending_orders = [p for p in self.positions if p.status == "PENDING"]

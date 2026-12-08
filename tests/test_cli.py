@@ -252,7 +252,7 @@ class AutotradeCliTests(unittest.TestCase):
         self.assertEqual(kwargs["swing_window"], 3)
 
     @patch("smc_bot.cli.run_autotrader")
-    def test_autotrade_defaults_to_wyckoff_quality(self, mock_run):
+    def test_autotrade_defaults_to_institutional_quality(self, mock_run):
         mock_run.return_value = 0
         cli.main([
             "autotrade",
@@ -262,9 +262,12 @@ class AutotradeCliTests(unittest.TestCase):
         ])
         mock_run.assert_called_once()
         _, kwargs = mock_run.call_args
-        self.assertEqual(kwargs["quality"], "wyckoff")
+        self.assertEqual(kwargs["quality"], "institutional")
         self.assertEqual(kwargs["swing_window"], 3)
         self.assertEqual(kwargs["reward_risk"], 1.8)
+        self.assertEqual(kwargs["timeframes"], ["M5", "M15"])
+        self.assertAlmostEqual(kwargs["paper_trader"].be_trigger_r, 1.3)
+        self.assertAlmostEqual(kwargs["paper_trader"].be_offset_r, 0.15)
 
     def test_load_dotenv(self):
         env_file = Path(self.directory.name) / ".env"

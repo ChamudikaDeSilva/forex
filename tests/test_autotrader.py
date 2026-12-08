@@ -1,9 +1,12 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from smc_bot.autotrader import AutoTrader, _resolve_stream_config
 from smc_bot.models import Signal
+from smc_bot.paper import PaperPosition, PaperTrader
 
 
 class TestAutoTrader(unittest.TestCase):
@@ -148,6 +151,116 @@ class TestAutoTrader(unittest.TestCase):
         eur_m1 = _resolve_stream_config("EUR_USD", "M1", "wyckoff", 3, 1.8, 24, 24, 0.00015, 0.15, 0.00002, 0.15)
         self.assertEqual(eur_m1.min_gap, 0.00002)
         self.assertEqual(eur_m1.entry_timeout, 24)
+
+    def test_post_loss_cooldown_blocks_immediate_same_side_reentry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pt = PaperTrader(initial_balance=10000.0, risk_pct=1.0, state_file=Path(tmp) / "pt.json")
+            now = datetime(2026, 12, 4, 9, 32, tzinfo=timezone.utc)
+            pt.positions.append(
+                PaperPosition(
+                    id="p1",
+                    pair="GBP_JPY",
+                    timeframe="M5",
+                    side="buy",
+                    entry=208.23,
+                    stop=208.17,
+                    target=208.34,
+                    units=1.0,
+                    risk_usd=100.0,
+                    reward_risk=1.8,
+                    status="LOSS",
+                    setup_time=(now - timedelta(minutes=20)).isoformat(),
+                    closed_time=(now - timedelta(minutes=2)).isoformat(),
+                )
+            )
+            trader = AutoTrader(
+                broker=pt,
+                telegram_client=self.telegram,
+                telegram_chat_id=self.chat_id,
+                paper_trader=pt,
+                verbose=False,
+            )
+            sig = Signal(
+                kind="setup",
+                time=now,
+                setup_time=now,
+                side="buy",
+                entry=208.22,
+                stop=208.15,
+                target=208.35,
+                gap_low=208.20,
+                gap_high=208.24,
+                expires=now + timedelta(minutes=60),
+                reason="Repeated setup",
+            )
+            trader.handle_signal(sig, "GBP_JPY", "M5")
+            self.assertEqual(len(pt.positions), 1)
+            self.telegram.send_message.assert_not_called()
+
+    def test_currency_correlation_and_same_pair_cross_tf_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pt = PaperTrader(initial_balance=10000.0, risk_pct=1.0, state_file=Path(tmp) / "pt_corr.json")
+            now = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+            trader = AutoTrader(
+                broker=pt,
+                telegram_client=self.telegram,
+                telegram_chat_id=self.chat_id,
+                paper_trader=pt,
+                verbose=False,
+            )
+            eur_jpy_buy = Signal(
+                kind="setup",
+                time=now,
+                setup_time=now,
+                side="buy",
+                entry=174.05,
+                stop=173.90,
+                target=174.32,
+                gap_low=174.00,
+                gap_high=174.10,
+                expires=now + timedelta(hours=1),
+                reason="EUR_JPY buy",
+            )
+            trader.handle_signal(eur_jpy_buy, "EUR_JPY", "M5")
+            self.assertEqual(len(pt.positions), 1)
+
+            # Same pair on M15 must be blocked while M5 is active
+            trader.handle_signal(eur_jpy_buy, "EUR_JPY", "M15")
+            self.assertEqual(len(pt.positions), 1)
+
+            # Correlated short-JPY exposure (GBP_JPY BUY) must be blocked
+            gbp_jpy_buy = Signal(
+                kind="setup",
+                time=now,
+                setup_time=now,
+                side="buy",
+                entry=208.80,
+                stop=208.60,
+                target=209.16,
+                gap_low=208.75,
+                gap_high=208.85,
+                expires=now + timedelta(hours=1),
+                reason="GBP_JPY buy",
+            )
+            trader.handle_signal(gbp_jpy_buy, "GBP_JPY", "M5")
+            self.assertEqual(len(pt.positions), 1)
+
+            # Uncorrelated AUD_USD BUY has neither EUR nor JPY exposure -> allowed!
+            aud_usd_buy = Signal(
+                kind="setup",
+                time=now,
+                setup_time=now,
+                side="buy",
+                entry=0.6500,
+                stop=0.6485,
+                target=0.6527,
+                gap_low=0.6498,
+                gap_high=0.6502,
+                expires=now + timedelta(hours=1),
+                reason="AUD_USD buy",
+            )
+            trader.handle_signal(aud_usd_buy, "AUD_USD", "M15")
+            self.assertEqual(len(pt.positions), 2)
 
 
 if __name__ == "__main__":

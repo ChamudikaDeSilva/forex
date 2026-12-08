@@ -65,8 +65,8 @@ class Config:
             raise ValueError("Stop buffer must be positive and finite")
         if not isfinite(self.min_gap) or self.min_gap <= 0:
             raise ValueError("Minimum FVG size must be positive and finite")
-        if self.quality not in ("standard", "high", "wyckoff"):
-            raise ValueError("Quality must be 'standard', 'high', or 'wyckoff'")
+        if self.quality not in ("standard", "high", "wyckoff", "institutional"):
+            raise ValueError("Quality must be 'standard', 'high', 'wyckoff', or 'institutional'")
 
 
 def config_for(pair: str, quality: str = "standard", **overrides: object) -> Config:
@@ -75,7 +75,7 @@ def config_for(pair: str, quality: str = "standard", **overrides: object) -> Con
     is_jpy = "JPY" in pair
 
     effective_quality = str(overrides.get("quality", quality))
-    if effective_quality in ("high", "wyckoff"):
+    if effective_quality in ("high", "wyckoff", "institutional"):
         if is_gold:
             stop_buffer, min_gap = 0.15, 0.15
         elif is_silver:
@@ -87,7 +87,7 @@ def config_for(pair: str, quality: str = "standard", **overrides: object) -> Con
 
         values: dict[str, object] = {
             "swing_window": 3,
-            "reward_risk": 1.8 if effective_quality == "wyckoff" else 2.0,
+            "reward_risk": 1.8 if effective_quality in ("wyckoff", "institutional") else 2.0,
             "stop_buffer": stop_buffer,
             "min_gap": min_gap,
             "quality": effective_quality,

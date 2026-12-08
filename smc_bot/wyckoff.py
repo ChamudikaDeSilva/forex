@@ -47,20 +47,20 @@ def _close_location_value(candle: Candle) -> float:
 
 def _min_structural_stop(pair: str, timeframe: str) -> float:
     """Instrument- and timeframe-aware minimum stop floor to prevent spread whipsaws."""
-    scale = 0.65 if timeframe == "M1" else (1.0 if timeframe == "M5" else 1.4)
+    scale = 0.85 if timeframe == "M1" else (1.0 if timeframe == "M5" else 1.2)
     if pair == "XAU_USD":
-        return 2.5 * scale
+        return 2.8 * scale
     if pair == "XAG_USD":
-        return 0.10 * scale
+        return 0.12 * scale
     if "JPY" in pair:
-        return 0.05 * scale
-    return 0.0005 * scale
+        return 0.06 * scale
+    return 0.0006 * scale
 
 
 def _is_dead_session(bar_time: datetime) -> bool:
-    """True during NY rollover (21:45-23:15 UTC) or pre-London doldrums (04:30-06:30 UTC)."""
+    """True outside liquid London/NY institutional hours (07:00-21:00 UTC)."""
     mins = bar_time.hour * 60 + bar_time.minute
-    return (21 * 60 + 45 <= mins <= 23 * 60 + 15) or (4 * 60 + 30 <= mins <= 6 * 60 + 30)
+    return mins < 7 * 60 or mins >= 21 * 60
 
 
 def _has_volume_effort(history: list[Candle], bar: Candle, min_rel_volume: float = 0.60) -> bool:
@@ -79,12 +79,13 @@ def _has_volume_effort(history: list[Candle], bar: Candle, min_rel_volume: float
 def _resolve_context(
     bias_at: Callable[[datetime], Any],
     time: datetime,
-) -> tuple[str, str, float, float | None, float | None, str, str, str]:
+) -> tuple[str, str, float, float | None, float | None, str, str, str, str]:
     val = bias_at(time)
     owner = getattr(bias_at, "__self__", None)
     tf_bias_fn = getattr(owner, "tf_bias", None)
     h4_bias = tf_bias_fn("H4", time) if callable(tf_bias_fn) else "neutral"
     h1_bias = tf_bias_fn("H1", time) if callable(tf_bias_fn) else "neutral"
+    m15_bias = tf_bias_fn("M15", time) if callable(tf_bias_fn) else "neutral"
 
     if hasattr(val, "active_side"):
         return (
@@ -96,35 +97,40 @@ def _resolve_context(
             getattr(val, "phase", "EXPANSION"),
             h4_bias,
             h1_bias,
+            m15_bias,
         )
     if isinstance(val, str):
         side = "buy" if val == "bullish" else ("sell" if val == "bearish" else ("both" if val == "both" else "none"))
-        return side, "PRO_TREND", 1.0, None, None, "EXPANSION", "neutral", "neutral"
-    return "none", "NONE", 0.0, None, None, "CONSOLIDATION", "neutral", "neutral"
+        return side, "PRO_TREND", 1.0, None, None, "EXPANSION", "neutral", "neutral", "neutral"
+    return "none", "NONE", 0.0, None, None, "CONSOLIDATION", "neutral", "neutral", "neutral"
 
 
 def _allows_direction(
     side: str,
+    timeframe: str,
     active_side: str,
     phase: str,
     classification: str,
     h4_bias: str,
     h1_bias: str,
+    m15_bias: str,
     allow_consolidation_range: bool,
+    allow_consolidation_m1: bool,
 ) -> bool:
     buying = side == "buy"
-    opposite_h4 = "bearish" if buying else "bullish"
-    opposite_h1 = "bearish" if buying else "bullish"
+    opp = "bearish" if buying else "bullish"
 
     if active_side in (side, "both"):
-        if classification == "INTRADAY_SWING" and h4_bias == opposite_h4:
+        if classification == "INTRADAY_SWING" and h4_bias == opp:
             return False
-        if classification != "RETRACEMENT" and h1_bias == opposite_h1:
+        if classification != "RETRACEMENT" and h1_bias == opp:
             return False
         return True
 
     if allow_consolidation_range and phase == "CONSOLIDATION":
-        return h4_bias != opposite_h4 and h1_bias != opposite_h1
+        if not allow_consolidation_m1 and timeframe == "M1":
+            return False
+        return h4_bias != opp and h1_bias != opp and m15_bias != opp
     return False
 
 
@@ -136,6 +142,7 @@ def wyckoff_scan(
     pair: str = "EUR_USD",
     *,
     allow_consolidation_range: bool = True,
+    allow_consolidation_m1: bool = False,
     session_filter: bool = True,
     range_lookback: int = 48,
     min_stop_atr: float = 1.2,
@@ -166,8 +173,8 @@ def wyckoff_scan(
             if low is not None:
                 lows.append(low)
 
-        active_side, classification, risk_factor, poi_target, equilibrium, phase, h4_bias, h1_bias = _resolve_context(
-            bias_at, candle.time
+        active_side, classification, risk_factor, poi_target, equilibrium, phase, h4_bias, h1_bias, m15_bias = (
+            _resolve_context(bias_at, candle.time)
         )
 
         if plan is not None:
@@ -176,7 +183,16 @@ def wyckoff_scan(
             gap_through = candle.open < plan.entry if buying else candle.open > plan.entry
             touched_entry = candle.low <= plan.entry if buying else candle.high >= plan.entry
             still_valid = _allows_direction(
-                plan.side, active_side, phase, classification, h4_bias, h1_bias, allow_consolidation_range
+                plan.side,
+                timeframe,
+                active_side,
+                phase,
+                classification,
+                h4_bias,
+                h1_bias,
+                m15_bias,
+                allow_consolidation_range,
+                allow_consolidation_m1,
             )
             if stop_touched or not still_valid or gap_through:
                 reason = (
@@ -225,6 +241,8 @@ def wyckoff_scan(
         if tr_span < 3.0 * atr:
             continue
 
+        is_trending = classification in ("PRO_TREND", "INTRADAY_SWING")
+
         if candidate is not None:
             buying = candidate.side == "buy"
             stop_touched = candle.low <= candidate.stop if buying else candle.high >= candidate.stop
@@ -233,7 +251,16 @@ def wyckoff_scan(
                 continue
 
             if not _allows_direction(
-                candidate.side, active_side, phase, classification, h4_bias, h1_bias, allow_consolidation_range
+                candidate.side,
+                timeframe,
+                active_side,
+                phase,
+                classification,
+                h4_bias,
+                h1_bias,
+                m15_bias,
+                allow_consolidation_range,
+                allow_consolidation_m1,
             ):
                 candidate = None
                 continue
@@ -256,8 +283,9 @@ def wyckoff_scan(
                     risk = entry - stop
                     pos = (entry - tr_low) / tr_span
                     room_r = (tr_high - entry) / risk if risk > 0 else 0.0
-                    pos_ok = pos <= 0.55
-                    eq_ok = equilibrium is None or entry <= equilibrium
+                    pos_ok = pos <= (0.80 if is_trending else 0.55)
+                    room_ok = True if is_trending else (room_r >= min_effect_r)
+                    eq_ok = True if is_trending else (equilibrium is None or entry <= equilibrium)
                 else:
                     entry = min(candidate.spring_extreme - 0.35 * (candidate.spring_extreme - candle.close), candle.high)
                     entry = max(entry, candle.close + 0.10 * (candidate.spring_extreme - candle.close))
@@ -265,11 +293,12 @@ def wyckoff_scan(
                     risk = stop - entry
                     pos = (entry - tr_low) / tr_span
                     room_r = (entry - tr_low) / risk if risk > 0 else 0.0
-                    pos_ok = pos >= 0.45
-                    eq_ok = equilibrium is None or entry >= equilibrium
+                    pos_ok = pos >= (0.20 if is_trending else 0.45)
+                    room_ok = True if is_trending else (room_r >= min_effect_r)
+                    eq_ok = True if is_trending else (equilibrium is None or entry >= equilibrium)
 
                 stop_floor = max(_min_structural_stop(pair, timeframe), min_stop_atr * atr)
-                if pos_ok and eq_ok and risk >= stop_floor and room_r >= min_effect_r:
+                if pos_ok and eq_ok and room_ok and risk >= stop_floor:
                     target = (
                         entry + config.reward_risk * risk
                         if buying
@@ -299,9 +328,8 @@ def wyckoff_scan(
                             gap_high=zone_high,
                             expires=candle.time + interval * config.entry_timeout,
                             reason=(
-                                f"[WYCKOFF {setup_cls}] Phase C {'Spring' if buying else 'UTAD'} at trading range "
-                                f"{'support' if buying else 'resistance'} + Phase D {'SOS' if buying else 'SOW'}; "
-                                f"planned {'LPS' if buying else 'LPSY'} entry"
+                                f"[WYCKOFF {setup_cls}] Phase C {'Spring' if buying else 'UTAD'} "
+                                f"+ Phase D {'SOS' if buying else 'SOW'}; planned {'LPS' if buying else 'LPSY'} entry"
                             ),
                             classification=setup_cls,
                             risk_factor=setup_risk,
@@ -318,16 +346,35 @@ def wyckoff_scan(
         clv = _close_location_value(candle)
 
         can_buy = _allows_direction(
-            "buy", active_side, phase, classification, h4_bias, h1_bias, allow_consolidation_range
+            "buy",
+            timeframe,
+            active_side,
+            phase,
+            classification,
+            h4_bias,
+            h1_bias,
+            m15_bias,
+            allow_consolidation_range,
+            allow_consolidation_m1,
         )
         can_sell = _allows_direction(
-            "sell", active_side, phase, classification, h4_bias, h1_bias, allow_consolidation_range
+            "sell",
+            timeframe,
+            active_side,
+            phase,
+            classification,
+            h4_bias,
+            h1_bias,
+            m15_bias,
+            allow_consolidation_range,
+            allow_consolidation_m1,
         )
 
         if can_buy and ("buy", low_sw.index) not in consumed and candle.low < low_sw.price < candle.close:
             sw_pos = (low_sw.price - tr_low) / tr_span
-            eq_ok = equilibrium is None or candle.close <= equilibrium
-            if sw_pos <= 0.35 and bar_rng >= 0.7 * atr and clv >= 0.50 and eq_ok:
+            max_sw_pos = 0.75 if is_trending else 0.35
+            eq_ok = True if is_trending else (equilibrium is None or candle.close <= equilibrium)
+            if sw_pos <= max_sw_pos and bar_rng >= 0.7 * atr and clv >= 0.50 and eq_ok:
                 consumed.add(("buy", low_sw.index))
                 candidate = _WyckoffCandidate(
                     side="buy",
@@ -339,8 +386,9 @@ def wyckoff_scan(
                 )
         elif can_sell and ("sell", high_sw.index) not in consumed and candle.high > high_sw.price > candle.close:
             sw_pos = (high_sw.price - tr_low) / tr_span
-            eq_ok = equilibrium is None or candle.close >= equilibrium
-            if sw_pos >= 0.65 and bar_rng >= 0.7 * atr and clv <= 0.50 and eq_ok:
+            min_sw_pos = 0.25 if is_trending else 0.65
+            eq_ok = True if is_trending else (equilibrium is None or candle.close >= equilibrium)
+            if sw_pos >= min_sw_pos and bar_rng >= 0.7 * atr and clv <= 0.50 and eq_ok:
                 consumed.add(("sell", high_sw.index))
                 candidate = _WyckoffCandidate(
                     side="sell",

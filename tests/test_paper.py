@@ -248,6 +248,89 @@ class TestPaperTrader(unittest.TestCase):
         open_trades = self.trader.get_open_trades()
         self.assertLess(float(open_trades[0]["currentUnits"]), 0.0)
 
+    def test_cross_timeframe_isolation_prevents_m5_bar_from_filling_m1_order(self):
+        setup_t = datetime(2026, 12, 4, 3, 59, tzinfo=timezone.utc)
+        sig = Signal(
+            kind="setup",
+            time=setup_t,
+            setup_time=setup_t,
+            side="sell",
+            entry=160.845,
+            stop=160.885,
+            target=160.773,
+            gap_low=160.818,
+            gap_high=160.845,
+            expires=setup_t + timedelta(minutes=24),
+            reason="M1 setup",
+        )
+        pos = self.trader.on_setup(sig, "USD_JPY", "M1")
+
+        # 03:55-04:00 M5 candle has high 160.861 from 03:56 (before setup_time!) and must NOT touch M1 order!
+        m5_events = self.trader.on_candle(
+            "USD_JPY",
+            candle_high=160.861,
+            candle_low=160.793,
+            candle_time=datetime(2026, 12, 4, 4, 0, tzinfo=timezone.utc),
+            candle_open=160.855,
+            timeframe="M5",
+        )
+        self.assertEqual(m5_events, [])
+        self.assertEqual(pos.status, "PENDING")
+
+        # 03:59-04:00 M1 candle started at 03:59 (== setup_t) with high 160.824 keeps it PENDING cleanly
+        m1_events = self.trader.on_candle(
+            "USD_JPY",
+            candle_high=160.824,
+            candle_low=160.793,
+            candle_time=datetime(2026, 12, 4, 4, 0, tzinfo=timezone.utc),
+            candle_open=160.817,
+            timeframe="M1",
+        )
+        self.assertEqual(m1_events, [])
+        self.assertEqual(pos.status, "PENDING")
+
+    def test_custom_be_trigger_locks_positive_offset_and_conservative_sl_priority(self):
+        pt = PaperTrader(
+            initial_balance=10000.0,
+            risk_pct=1.0,
+            state_file=Path(self.tmp.name) / "pt_custom.json",
+            be_trigger_r=1.3,
+            be_offset_r=0.15,
+        )
+        now = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+        sig = Signal(
+            kind="setup",
+            time=now,
+            setup_time=now,
+            side="buy",
+            entry=1.10000,
+            stop=1.09800,  # 1R = 0.00200
+            target=1.10360,  # 1.8R
+            gap_low=1.09980,
+            gap_high=1.10020,
+            expires=now + timedelta(hours=2),
+            reason="Setup",
+        )
+        pos = pt.on_setup(sig, "EUR_USD", "M15")
+
+        # Fill
+        pt.on_candle("EUR_USD", candle_high=1.10050, candle_low=1.09990, candle_time=now + timedelta(minutes=15))
+        # +1.1R does NOT prematurely arm BE when trigger is 1.3R
+        ev_11 = pt.on_candle("EUR_USD", candle_high=1.10220, candle_low=1.10050, candle_time=now + timedelta(minutes=30))
+        self.assertEqual(ev_11, [])
+        self.assertFalse(pos.is_break_even)
+
+        # +1.35R arms BE at +0.15R (1.10030)
+        ev_13 = pt.on_candle("EUR_USD", candle_high=1.10270, candle_low=1.10100, candle_time=now + timedelta(minutes=45))
+        self.assertEqual([e["type"] for e in ev_13], ["BREAK_EVEN"])
+        self.assertAlmostEqual(pos.stop, 1.10030)
+
+        # Ambiguous whipsaw bar spanning both locked stop (1.10030) and target (1.10360) resolves conservatively at stop (+0.15R)
+        ev_close = pt.on_candle("EUR_USD", candle_high=1.10400, candle_low=1.10010, candle_time=now + timedelta(minutes=60))
+        self.assertEqual(ev_close[0]["result"], "BREAK_EVEN")
+        self.assertAlmostEqual(pos.realized_r, 0.15)
+        self.assertAlmostEqual(pt.balance, 10015.0)
+
 
 if __name__ == "__main__":
     unittest.main()

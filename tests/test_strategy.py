@@ -276,6 +276,41 @@ class ScanTests(unittest.TestCase):
         events = scan(candles, std_cfg, "M5", lambda _: regime)
         self.assertEqual([e.kind for e in events], ["setup"])
 
+    def test_high_quality_rejects_clipped_sub_1r_retracement(self):
+        from smc_bot.regime import MarketRegime
+        candles = long_pattern()
+        high_cfg = Config(swing_window=1, stop_buffer=0.1, min_gap=0.05, sweep_timeout=12, entry_timeout=3, quality="high")
+
+        # Entry=101.5, stop=96.9 -> risk=4.6. A POI target at 103.0 leaves only ~0.33R -> rejected.
+        tight_regime = MarketRegime(
+            time=candles[-1].time,
+            macro_bias="bearish",
+            intermediate_bias="bullish",
+            phase="RETRACEMENT",
+            active_side="buy",
+            classification="RETRACEMENT",
+            risk_factor=0.5,
+            equilibrium=110.0,
+            poi_target=103.0,
+        )
+        self.assertEqual(scan(candles, high_cfg, "M5", lambda _: tight_regime), [])
+
+        # A POI target at 107.0 offers ~1.20R (>= 1.0R) and clips target to 107.0.
+        valid_regime = MarketRegime(
+            time=candles[-1].time,
+            macro_bias="bearish",
+            intermediate_bias="bullish",
+            phase="RETRACEMENT",
+            active_side="buy",
+            classification="RETRACEMENT",
+            risk_factor=0.5,
+            equilibrium=110.0,
+            poi_target=107.0,
+        )
+        events = scan(candles, high_cfg, "M5", lambda _: valid_regime)
+        self.assertEqual([e.kind for e in events], ["setup"])
+        self.assertAlmostEqual(events[0].target, 107.0)
+
 
 if __name__ == "__main__":
     unittest.main()

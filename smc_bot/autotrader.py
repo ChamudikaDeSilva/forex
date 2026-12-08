@@ -10,7 +10,7 @@ import os
 import sys
 import time
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,15 @@ from .strategy import scan
 from .telegram import TelegramClient, TelegramController
 
 logger = logging.getLogger("smc_bot.autotrader")
+
+
+def currency_exposures(pair: str, side: str) -> set[tuple[str, str]]:
+    """Return directional currency legs, e.g. ('EUR_JPY', 'buy') -> {('EUR', 'long'), ('JPY', 'short')}."""
+    parts = pair.split("_")
+    base, quote = (parts[0], parts[1]) if len(parts) == 2 else (pair, "USD")
+    if side == "buy":
+        return {(base, "long"), (quote, "short")}
+    return {(base, "short"), (quote, "long")}
 
 
 class AutoTrader:
@@ -45,7 +54,10 @@ class AutoTrader:
         paper_trader: PaperTrader | None = None,
         trend_timeframes: list[str] | tuple[str, ...] | None = None,
         engine: str = "hierarchical",
-        quality: str = "wyckoff",
+        quality: str = "institutional",
+        max_open_positions: int = 4,
+        correlation_guard: bool = True,
+        cooldown_minutes: int = 90,
     ):
         self.broker = broker
         self.telegram_client = telegram_client
@@ -61,6 +73,9 @@ class AutoTrader:
         self.trend_timeframes = list(trend_timeframes) if trend_timeframes else ["H1", "H4", "D"]
         self.engine = engine
         self.quality = quality
+        self.max_open_positions = max_open_positions
+        self.correlation_guard = correlation_guard
+        self.cooldown_minutes = cooldown_minutes
         self.active_orders: dict[str, str] = {}  # signal_key -> broker_order_id
 
     def send_alert(self, text: str) -> None:
@@ -74,16 +89,49 @@ class AutoTrader:
     def handle_signal(self, signal: Signal, pair: str, timeframe: str) -> None:
         """React to strategy signal: place/cancel orders and notify Telegram."""
         sig_key = f"{pair}:{timeframe}:{signal.setup_time.isoformat()}:{signal.side}"
-        quality_label = getattr(self, "quality", "wyckoff")
+        quality_label = getattr(self, "quality", "institutional")
 
         if signal.kind == "setup":
-            # Guard: Prevent duplicate positions on the same pair and timeframe
+            new_exp = currency_exposures(pair, signal.side)
+            # Guard: Prevent duplicate pair risk, correlated currency stacking, heat overload, and revenge entries
             if self.paper_trader:
+                open_count = sum(1 for p in self.paper_trader.positions if p.status == "OPEN")
+                if open_count >= self.max_open_positions:
+                    if self.verbose:
+                        print(f"[{pair}] {timeframe} Setup skipped: Max open positions ({self.max_open_positions}) reached")
+                    return
                 for p in self.paper_trader.positions:
-                    if p.pair == pair and p.timeframe == timeframe and p.status in ("PENDING", "OPEN"):
+                    if p.pair == pair and p.status in ("PENDING", "OPEN"):
                         if self.verbose:
-                            print(f"[{pair}] {timeframe} Setup skipped: Active position #{p.id} is already {p.status}")
+                            print(f"[{pair}] {timeframe} Setup skipped: Active position #{p.id} ({p.timeframe}) is already {p.status}")
                         return
+                    if self.correlation_guard and p.status in ("PENDING", "OPEN"):
+                        if new_exp & currency_exposures(p.pair, p.side):
+                            if self.verbose:
+                                print(
+                                    f"[{pair}] {timeframe} Setup skipped: Correlated currency exposure with active {p.pair} {p.side.upper()}"
+                                )
+                            return
+                    if p.pair == pair and p.side == signal.side and p.status == "LOSS" and p.closed_time:
+                        try:
+                            closed_dt = datetime.fromisoformat(p.closed_time)
+                            if (signal.time - closed_dt) < timedelta(minutes=self.cooldown_minutes):
+                                if self.verbose:
+                                    print(
+                                        f"[{pair}] {timeframe} Setup skipped: {self.cooldown_minutes}m post-loss cooldown on {signal.side.upper()}"
+                                    )
+                                return
+                        except ValueError:
+                            pass
+            elif self.active_orders:
+                for active_key in self.active_orders:
+                    kp = active_key.split(":")
+                    if len(kp) >= 4:
+                        act_pair, act_side = kp[0], kp[-1]
+                        if act_pair == pair:
+                            return
+                        if self.correlation_guard and (new_exp & currency_exposures(act_pair, act_side)):
+                            return
 
             order_status = "⚠️ Execution Paused"
             units_text = "N/A"
@@ -145,7 +193,11 @@ class AutoTrader:
             else:
                 risk_label = f"{risk_factor:.2f}x Risk (Range)"
             poi_line = f"• <b>Anchor POI:</b> <code>{format_price(pair, poi_target)}</code>\n" if poi_target else ""
-            zone_label = "LPS / Zone" if quality_label == "wyckoff" else "FVG Range"
+            zone_label = (
+                "OB / Zone"
+                if quality_label == "institutional"
+                else ("LPS / Zone" if quality_label == "wyckoff" else "FVG Range")
+            )
 
             msg = (
                 f"{type_icon} <b>SMC SETUP: {pair} ({timeframe})</b>\n"
@@ -252,6 +304,13 @@ def _dispatch_paper_events(trader: AutoTrader, resolved: list[dict[str, Any]]) -
         ev_type = ev.get("type")
         pos = ev["position"]
         if ev_type == "FILLED":
+            be_trig = getattr(trader.paper_trader, "be_trigger_r", 1.3)
+            be_off = getattr(trader.paper_trader, "be_offset_r", 0.15)
+            be_note = (
+                f"Auto BE @ +{be_trig:.1f}R -> +{be_off:.2f}R"
+                if be_trig is not None
+                else "Fixed TP/SL"
+            )
             fill_msg = (
                 f"📬 <b>SMC PAPER ORDER FILLED: {pos.pair} ({pos.timeframe})</b>\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
@@ -259,16 +318,18 @@ def _dispatch_paper_events(trader: AutoTrader, resolved: list[dict[str, Any]]) -
                 f"• <b>Fill Price:</b> <code>{format_price(pos.pair, pos.entry)}</code>\n"
                 f"• <b>Target:</b> <code>{format_price(pos.pair, pos.target)}</code>\n"
                 f"• <b>Stop:</b> <code>{format_price(pos.pair, pos.stop)}</code>\n"
-                f"Position is now OPEN and actively tracking TP/SL (Auto BE @ +1.0R)."
+                f"Position is now OPEN and actively tracking TP/SL ({be_note})."
             )
             trader.send_alert(fill_msg)
             print(f"[{pos.pair}] {pos.timeframe} PAPER ORDER FILLED @ {format_price(pos.pair, pos.entry)}")
         elif ev_type == "BREAK_EVEN":
+            be_trig = getattr(trader.paper_trader, "be_trigger_r", 1.3) or 1.0
+            be_off = getattr(trader.paper_trader, "be_offset_r", 0.0)
             be_msg = (
                 f"🛡️ <b>SMC BREAK-EVEN ACTIVATED: {pos.pair} ({pos.timeframe})</b>\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
-                f"• <b>Trigger:</b> Profit reached +1.0R!\n"
-                f"• <b>Action:</b> Stop Loss moved to Entry (<code>{format_price(pos.pair, pos.entry)}</code>)\n"
+                f"• <b>Trigger:</b> Profit reached +{be_trig:.1f}R!\n"
+                f"• <b>Action:</b> Stop Loss moved to <code>{format_price(pos.pair, pos.stop)}</code> (+{be_off:.2f}R locked)\n"
                 f"• <b>Status:</b> Position is now 100% <b>RISK-FREE</b>."
             )
             trader.send_alert(be_msg)
@@ -324,7 +385,7 @@ def run_autotrader(
     intraday_trend: bool = False,
     trend_timeframes: list[str] | tuple[str, ...] | None = None,
     engine: str = "hierarchical",
-    quality: str = "wyckoff",
+    quality: str = "institutional",
 ) -> int:
     """Main execution loop for scanning and trading."""
     trend_frames: tuple[str, ...]
@@ -356,9 +417,9 @@ def run_autotrader(
     )
 
     quality_banner = (
-        "🏛️ Wyckoff + SMC Hybrid"
-        if quality == "wyckoff"
-        else ("💎 High Conviction" if quality == "high" else "Standard")
+        "🏦 Institutional Sweep + Order Block"
+        if quality == "institutional"
+        else ("🏛️ Wyckoff + SMC Hybrid" if quality == "wyckoff" else ("💎 High Conviction" if quality == "high" else "Standard"))
     )
     controller: TelegramController | None = None
     if telegram_client and telegram_chat_id:
@@ -443,6 +504,7 @@ def run_autotrader(
                                 last_bar.low,
                                 last_bar.time,
                                 candle_open=last_bar.open,
+                                timeframe=tf,
                             )
                             _dispatch_paper_events(trader, resolved)
 

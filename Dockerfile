@@ -8,5 +8,5 @@ COPY smc_bot/ /app/smc_bot/
 ENV PYTHONUNBUFFERED=1
 
 ENTRYPOINT ["python3", "-m", "smc_bot"]
-CMD ["autotrade", "--broker", "paper", "--feed", "yahoo", "--timeframes", "M1", "M5", "--engine", "hierarchical", "--quality", "wyckoff", "--interval", "15"]
+CMD ["autotrade", "--broker", "paper", "--feed", "yahoo", "--timeframes", "M5", "M15", "--engine", "hierarchical", "--quality", "institutional", "--interval", "15"]
 

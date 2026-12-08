@@ -132,6 +132,74 @@ class WyckoffTests(unittest.TestCase):
         events = wyckoff_scan(candles, self.cfg, "M5", lambda _: "bullish", pair="XAU_USD")
         self.assertEqual(events, [])
 
+    def test_m1_consolidation_range_chop_is_blocked(self):
+        m1_base = START
+        candles = [
+            Candle(m1_base + timedelta(minutes=i), c.open, c.high, c.low, c.close, c.volume)
+            for i, c in enumerate(range_spring_sequence())
+        ]
+        consol = MarketRegime(
+            time=candles[-1].time,
+            macro_bias="neutral",
+            intermediate_bias="neutral",
+            phase="CONSOLIDATION",
+            active_side="none",
+            classification="NONE",
+            risk_factor=0.0,
+            equilibrium=106.0,
+        )
+        # M1 must NOT take directionless CONSOLIDATION range scalps
+        self.assertEqual(wyckoff_scan(candles, self.cfg, "M1", lambda _: consol, pair="XAU_USD"), [])
+
+    def test_consolidation_range_blocked_when_m15_opposes(self):
+        candles = range_spring_sequence()
+        base = START - timedelta(hours=3)
+        # Bearish M15 swings (strict LH+LL) while H1/H4/D stay flat neutral
+        bear_m15 = [
+            Candle(base + timedelta(minutes=15 * i), o, h, l, c)
+            for i, (o, h, l, c) in enumerate([
+                (110, 112, 109, 110),
+                (111, 114, 110, 111),  # High 1 = 114
+                (109, 110, 106, 108),  # Low 1 = 106
+                (108, 112, 107, 108),  # High 2 = 112 (< 114)
+                (106, 107, 104, 105),
+                (105, 106, 102, 104),  # Low 2 = 102 (< 106)
+                (104, 105, 103, 104),  # Confirms Low 2
+            ])
+        ]
+        end_t = candles[-1].time
+        while bear_m15[-1].time < end_t:
+            bear_m15.append(Candle(bear_m15[-1].time + timedelta(minutes=15), 103, 103.5, 102.5, 103))
+        flat_tf = [Candle(end_t, 105, 106, 104, 105)]
+        det = HierarchicalRegimeDetector(
+            {"M15": bear_m15, "H1": flat_tf, "H4": flat_tf, "D": flat_tf},
+            swing_window=1,
+        )
+        self.assertEqual(det.tf_bias("M15", end_t), "bearish")
+        self.assertEqual(wyckoff_scan(candles, self.cfg, "M5", det.evaluate_at, pair="XAU_USD"), [])
+
+    def test_pro_trend_continuation_pullback_not_blocked_by_range_ceiling(self):
+        candles = range_spring_sequence()
+        # Keep pre-Spring range top at 104.2 (so tr_span=4.2 >= 3*ATR while room_r below tr_high < 1.3!)
+        for i in range(25):
+            if i == 2:
+                candles[i] = bar(i, 102.0, 104.2, 101.5, 103.0)
+            else:
+                candles[i] = bar(i, 102.0, 102.8, 101.6, 102.2)
+        pro = MarketRegime(
+            time=candles[-1].time,
+            macro_bias="bullish",
+            intermediate_bias="bullish",
+            phase="EXPANSION",
+            active_side="buy",
+            classification="PRO_TREND",
+            risk_factor=1.0,
+            equilibrium=99.0,  # Above 4H eq, yet allowed cleanly for Phase E PRO_TREND continuation
+        )
+        events = wyckoff_scan(candles, self.cfg, "M5", lambda _: pro, pair="XAU_USD")
+        self.assertEqual([e.kind for e in events], ["setup"])
+        self.assertEqual(events[0].classification, "PRO_TREND")
+
     def test_prefix_causality_matches_full_scan(self):
         candles = range_spring_sequence() + [
             bar(32, 104.5, 105.0, 100.8, 104.0),

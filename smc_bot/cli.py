@@ -62,11 +62,11 @@ def status(message: str, json_output: bool = False) -> None:
 
 def configuration(args: argparse.Namespace, pair: str) -> Config:
     gold = pair == "XAU_USD"
-    quality = getattr(args, "quality", "wyckoff")
+    quality = getattr(args, "quality", "institutional")
     swing_window = args.swing_window
-    if quality in ("high", "wyckoff") and swing_window == 2:
+    if quality in ("high", "wyckoff", "institutional") and swing_window == 2:
         swing_window = 3
-    rr = args.rr if args.rr is not None else (1.8 if quality == "wyckoff" else 2.0)
+    rr = args.rr if args.rr is not None else (1.8 if quality in ("wyckoff", "institutional") else 2.0)
     return config_for(
         pair,
         quality=quality,
@@ -153,9 +153,9 @@ def watch(args: argparse.Namespace) -> int:
 
 def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pairs", nargs="+", choices=PAIRS, default=list(PAIRS))
-    parser.add_argument("--timeframes", nargs="+", choices=("M1", "M5", "M15"), default=["M1", "M5"])
+    parser.add_argument("--timeframes", nargs="+", choices=("M1", "M5", "M15"), default=["M5", "M15"])
     parser.add_argument("--json", action="store_true", help="Print signal JSON lines; send status text to stderr")
-    parser.add_argument("--rr", type=float, default=None, help="Planned reward/risk ratio (default 1.8 for wyckoff, 2.0 otherwise)")
+    parser.add_argument("--rr", type=float, default=None, help="Planned reward/risk ratio (default 1.8 for institutional/wyckoff, 2.0 otherwise)")
     parser.add_argument("--swing-window", type=int, default=2, help="Bars on each side confirming a swing")
     parser.add_argument("--sweep-bars", type=int, default=12, help="Bars allowed from sweep to structure break")
     parser.add_argument("--entry-bars", type=int, default=12, help="Completed bars allowed for an FVG retracement")
@@ -165,9 +165,9 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--gold-gap", type=float, default=0.05, help="Minimum gold FVG width in dollars")
     parser.add_argument(
         "--quality",
-        choices=("wyckoff", "high", "standard"),
-        default="wyckoff",
-        help="Quality filter: wyckoff (Phase C Spring/UTAD + SOS/SOW + Effort, default), high (Premium/Discount gate), or standard",
+        choices=("institutional", "high", "standard", "wyckoff"),
+        default="institutional",
+        help="Quality filter: institutional (Discount Sweep + Order Block + Spread/ATR guards, default), high, standard, or wyckoff",
     )
 
 
@@ -246,7 +246,12 @@ def main(argv: list[str] | None = None) -> int:
             bridge: MT5BridgeServer | None = None
 
             if args.broker == "paper":
-                paper_trader = PaperTrader(initial_balance=args.initial_balance, risk_pct=args.risk_pct)
+                paper_trader = PaperTrader(
+                    initial_balance=args.initial_balance,
+                    risk_pct=args.risk_pct,
+                    be_trigger_r=1.3,
+                    be_offset_r=0.15,
+                )
                 broker = paper_trader
             elif args.broker == "oanda":
                 if not oanda_token and sys.stdin.isatty():
@@ -276,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
             tg_chat_id = (args.telegram_chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
             tg_client = TelegramClient(tg_token) if tg_token else None
 
-            quality = getattr(args, "quality", "wyckoff")
+            quality = getattr(args, "quality", "institutional")
             sweep_bars = args.sweep_bars
             entry_bars = args.entry_bars
             fx_gap = args.fx_gap
@@ -284,9 +289,9 @@ def main(argv: list[str] | None = None) -> int:
             fx_buffer = args.fx_buffer
             gold_buffer = args.gold_buffer
             swing_window = args.swing_window
-            reward_risk = args.rr if args.rr is not None else (1.8 if quality == "wyckoff" else 2.0)
+            reward_risk = args.rr if args.rr is not None else (1.8 if quality in ("wyckoff", "institutional") else 2.0)
 
-            if quality in ("high", "wyckoff"):
+            if quality in ("high", "wyckoff", "institutional"):
                 if swing_window == 2:
                     swing_window = 3
                 if fx_gap == 0.00005:
